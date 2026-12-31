@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation IPv4/IPv6 CIDR network library with full parity
+/// against `ipnet 2.12.3` (`Ipv4Addr`, `Ipv6Addr`, `IpAddr`, `Ipv4Net`,
+/// `Ipv6Net`, `IpNet`, `Ipv4Subnets`, `Ipv6Subnets`, `IpSubnets`,
+/// `Ipv4AddrRange`, `Ipv6AddrRange`, `IpAddrRange`, `aggregate_v4` /
+/// `aggregate_v6` / `aggregate`, contiguous netmask validation, strict CIDR
+/// and host parsers, RFC 5952 canonical IPv6 formatting, bitwise/saturating
+/// IP arithmetic, and RFC 6890 special-purpose predicates).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ipnet_cidr"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

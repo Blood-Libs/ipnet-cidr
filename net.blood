@@ -1,0 +1,1403 @@
+/// Zero-allocation CIDR network types (`Ipv4Net`, `Ipv6Net`, `IpNet`) and
+/// zero-allocation `std.Iter` cursors (`Ipv4AddrRange`, `Ipv6AddrRange`,
+/// `IpAddrRange`, `Ipv4Subnets`, `Ipv6Subnets`, `IpSubnets`) with full parity
+/// against `ipnet 2.12.3`.
+namespace ipnet_cidr
+
+// ---------------------------------------------------------------------------
+// Internal prefix-length byte parser (matches `ipnet 2.12.3` `src/parser.rs`)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn parse_prefix_bytes(data: [u8], start: u64, end: u64, max_digits: u64, upto: u32) -> u8 fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.InvalidPrefix)
+    }
+    let span: u64 = end - start
+    if span > max_digits {
+        fail AddrParseError.new(.InvalidPrefix)
+    }
+    let val: u32 = 0u32
+    let p: u64 = start
+    while p < end {
+        let b: u8 = data[p]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail AddrParseError.new(.InvalidPrefix)
+        }
+        val = (val * 10u32) + (b - 0x30u8).to_u32()
+        if val >= upto {
+            fail AddrParseError.new(.InvalidPrefix)
+        }
+        p += 1u64
+    }
+    val.to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Ipv4Net
+// ---------------------------------------------------------------------------
+
+/// An IPv4 CIDR network address (`addr/prefix_len`, `prefix_len <= 32`).
+@derive(Copy, Eq, Show)
+pub struct Ipv4Net {
+    pub addr: Ipv4Addr
+    pub prefix_len: u8
+}
+
+impl std.Ord for Ipv4Net {
+    @inline(always)
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let c: Ordering = a.addr.cmp(b.addr)
+        if c == Ordering.Equal { a.prefix_len.cmp(b.prefix_len) } else { c }
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Ipv4Net {
+    @inline(always)
+    fn hash(v: Self) -> u64 {
+        hash_mix(std.Hash.hash(v.addr), v.prefix_len.to_u64())
+    }
+}
+
+/// Default IPv4 network (`0.0.0.0/0`), matching `ipnet::Ipv4Net::default()`.
+@inline(always)
+pub fn Ipv4Net.default() -> Ipv4Net {
+    Ipv4Net { addr: Ipv4Addr.unspecified(), prefix_len: 0u8 }
+}
+
+/// Construct an [[Ipv4Net]] from `addr` and `prefix_len` (`0..=32`).
+@inline(always)
+pub fn Ipv4Net.new(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Net fails { PrefixLenError } {
+    if prefix_len > 32u8 {
+        fail PrefixLenError {}
+    }
+    Ipv4Net { addr: addr, prefix_len: prefix_len }
+}
+
+/// Construct an [[Ipv4Net]], trapping if `prefix_len > 32` (`ipnet::Ipv4Net::new_assert`).
+@inline(always)
+pub fn Ipv4Net.new_assert(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Net requires prefix_len <= 32u8 {
+    Ipv4Net { addr: addr, prefix_len: prefix_len }
+}
+
+/// Construct a `/32` host network from an [[Ipv4Addr]].
+@inline(always)
+pub fn Ipv4Net.from_addr(addr: Ipv4Addr) -> Ipv4Net {
+    Ipv4Net { addr: addr, prefix_len: 32u8 }
+}
+
+/// Construct an [[Ipv4Net]] from `addr` and a contiguous `netmask`.
+/// Fails with [[PrefixLenError]] if `netmask` is non-contiguous.
+@inline
+pub fn Ipv4Net.with_netmask(addr: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Net fails { PrefixLenError } {
+    let prefix: u8 = ipv4_mask_to_prefix(netmask)?
+    Ipv4Net { addr: addr, prefix_len: prefix }
+}
+
+@inline
+priv fn find_slash_v4(data: [u8], start: u64, end: u64) -> u64 {
+    let span: u64 = end - start
+    if span >= 3u64 && data[end - 3u64] == 0x2Fu8 {
+        return end - 3u64
+    }
+    if span >= 2u64 && data[end - 2u64] == 0x2Fu8 {
+        return end - 2u64
+    }
+    std.bytes.find_byte(data, start, end, 0x2Fu8)
+}
+
+@inline
+priv fn find_slash_v6(data: [u8], start: u64, end: u64) -> u64 {
+    let span: u64 = end - start
+    if span >= 3u64 && data[end - 3u64] == 0x2Fu8 {
+        return end - 3u64
+    }
+    if span >= 4u64 && data[end - 4u64] == 0x2Fu8 {
+        return end - 4u64
+    }
+    if span >= 2u64 && data[end - 2u64] == 0x2Fu8 {
+        return end - 2u64
+    }
+    std.bytes.find_byte(data, start, end, 0x2Fu8)
+}
+
+/// Parse a strict IPv4 CIDR `addr/prefix` from `data[start..end]` with 0 heap allocations.
+pub fn parse_ipv4_net_bytes(data: [u8], start: u64, end: u64) -> Ipv4Net fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let slash: u64 = find_slash_v4(data, start, end)
+    if slash >= end {
+        fail AddrParseError.new(.MissingPrefix)
+    }
+    let addr: Ipv4Addr = parse_ipv4_bytes(data, start, slash)?
+    let prefix: u8 = parse_prefix_bytes(data, slash + 1u64, end, 2u64, 33u32)?
+    Ipv4Net { addr: addr, prefix_len: prefix }
+}
+
+/// Parse an IPv4 CIDR or bare IPv4 host (defaulting to `/32`) from `data[start..end]`.
+pub fn parse_ipv4_net_bytes_default(data: [u8], start: u64, end: u64) -> Ipv4Net fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let slash: u64 = find_slash_v4(data, start, end)
+    if slash >= end {
+        let addr: Ipv4Addr = parse_ipv4_bytes(data, start, end)?
+        return Ipv4Net { addr: addr, prefix_len: 32u8 }
+    }
+    let addr: Ipv4Addr = parse_ipv4_bytes(data, start, slash)?
+    let prefix: u8 = parse_prefix_bytes(data, slash + 1u64, end, 2u64, 33u32)?
+    Ipv4Net { addr: addr, prefix_len: prefix }
+}
+
+/// Parse a strict IPv4 CIDR `addr/prefix` from `s` with 0 heap allocations.
+pub fn Ipv4Net.parse(s: str) -> Ipv4Net fails { AddrParseError } {
+    parse_ipv4_net_bytes(s, 0u64, s.len())?
+}
+
+/// Parse a strict IPv4 CIDR `addr/prefix` from `data` with 0 heap allocations.
+pub fn Ipv4Net.parse_bytes(data: [u8]) -> Ipv4Net fails { AddrParseError } {
+    parse_ipv4_net_bytes(data, 0u64, data.len())?
+}
+
+/// Parse an IPv4 CIDR or bare IPv4 host (defaulting to `/32`) from `s`.
+pub fn Ipv4Net.parse_with_default_prefix(s: str) -> Ipv4Net fails { AddrParseError } {
+    parse_ipv4_net_bytes_default(s, 0u64, s.len())?
+}
+
+/// Return the stored address (preserving host bits).
+@inline(always)
+pub fn Ipv4Net.addr(net: Ipv4Net) -> Ipv4Addr {
+    net.addr
+}
+
+/// Return the prefix length (`0..=32`).
+@inline(always)
+pub fn Ipv4Net.prefix_len(net: Ipv4Net) -> u8 {
+    net.prefix_len
+}
+
+/// Return the maximum valid prefix length (`32`).
+@inline(always)
+pub fn Ipv4Net.max_prefix_len(_net: Ipv4Net) -> u8 {
+    32u8
+}
+
+/// Return the network mask as a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Net.netmask_u32(net: Ipv4Net) -> u32 {
+    if net.prefix_len == 0u8 {
+        0u32
+    } else if net.prefix_len >= 32u8 {
+        ALL32
+    } else {
+        ALL32 << (32u32 - net.prefix_len.to_u32())
+    }
+}
+
+/// Return the network mask as an [[Ipv4Addr]].
+@inline(always)
+pub fn Ipv4Net.netmask(net: Ipv4Net) -> Ipv4Addr {
+    Ipv4Addr { bits: net.netmask_u32() }
+}
+
+/// Return the host mask as a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Net.hostmask_u32(net: Ipv4Net) -> u32 {
+    if net.prefix_len >= 32u8 {
+        0u32
+    } else {
+        ALL32 >> net.prefix_len.to_u32()
+    }
+}
+
+/// Return the host mask as an [[Ipv4Addr]].
+@inline(always)
+pub fn Ipv4Net.hostmask(net: Ipv4Net) -> Ipv4Addr {
+    Ipv4Addr { bits: net.hostmask_u32() }
+}
+
+/// Return the network address (`addr & netmask`).
+@inline(always)
+pub fn Ipv4Net.network(net: Ipv4Net) -> Ipv4Addr {
+    Ipv4Addr { bits: net.addr.bits & net.netmask_u32() }
+}
+
+/// Return the broadcast address (`addr | hostmask`).
+@inline(always)
+pub fn Ipv4Net.broadcast(net: Ipv4Net) -> Ipv4Addr {
+    Ipv4Addr { bits: net.addr.bits | net.hostmask_u32() }
+}
+
+/// Return a copy of `net` with host bits zeroed (`network/prefix_len`).
+@inline(always)
+pub fn Ipv4Net.trunc(net: Ipv4Net) -> Ipv4Net {
+    Ipv4Net { addr: net.network(), prefix_len: net.prefix_len }
+}
+
+/// Return `true` iff `net` has a valid prefix length (`<= 32`) and contiguous netmask.
+@inline(always)
+pub fn Ipv4Net.is_valid_netmask(net: Ipv4Net) -> bool {
+    net.prefix_len <= 32u8 && net.netmask().is_valid_netmask()
+}
+
+/// Return `true` iff `net` contains `ip`.
+@inline(always)
+pub fn Ipv4Net.contains_ip(net: Ipv4Net, ip: Ipv4Addr) -> bool {
+    ((ip.bits ^ net.addr.bits) & net.netmask_u32()) == 0u32
+}
+
+/// Return `true` iff `net` completely contains `other`.
+@inline(always)
+pub fn Ipv4Net.contains_net(net: Ipv4Net, other: Ipv4Net) -> bool {
+    net.prefix_len <= other.prefix_len && net.contains_ip(other.addr)
+}
+
+/// Return the truncated parent supernet (`prefix_len - 1`), or `.None` for `/0`.
+@inline
+pub fn Ipv4Net.supernet(net: Ipv4Net) -> Option<Ipv4Net> {
+    if net.prefix_len == 0u8 {
+        return .None
+    }
+    let parent: Ipv4Net = Ipv4Net { addr: net.addr, prefix_len: net.prefix_len - 1u8 }
+    .Some(parent.trunc())
+}
+
+/// Return `true` iff `net` and `other` share the same `prefix_len > 0` and supernet
+/// (matching `ipnet 2.12.3`).
+@inline
+pub fn Ipv4Net.is_sibling(net: Ipv4Net, other: Ipv4Net) -> bool {
+    if net.prefix_len == 0u8 || net.prefix_len != other.prefix_len {
+        return false
+    }
+    let parent: Ipv4Net = Ipv4Net { addr: net.addr, prefix_len: net.prefix_len - 1u8 }
+    parent.contains_net(other)
+}
+
+/// Return a zero-allocation iterator over host addresses in `net`.
+/// Matches `ipnet 2.12.3` & RFC 3021: excludes network and broadcast when
+/// `prefix_len < 31`, includes both for `/31` and the single address for `/32`.
+@inline
+pub fn Ipv4Net.hosts(net: Ipv4Net) -> Ipv4AddrRange {
+    let start: Ipv4Addr = net.network()
+    let end: Ipv4Addr = net.broadcast()
+    if net.prefix_len < 31u8 {
+        start = start.saturating_add(1u32)
+        end = end.saturating_sub(1u32)
+    }
+    Ipv4AddrRange.new(start, end)
+}
+
+/// Return a zero-allocation iterator over all subnets of `net` with prefix length
+/// `new_prefix_len`. Fails with [[PrefixLenError]] if `new_prefix_len < net.prefix_len`
+/// or `new_prefix_len > 32`.
+@inline
+pub fn Ipv4Net.subnets(net: Ipv4Net, new_prefix_len: u8) -> Ipv4Subnets fails { PrefixLenError } {
+    if net.prefix_len > new_prefix_len || new_prefix_len > 32u8 {
+        fail PrefixLenError {}
+    }
+    Ipv4Subnets.new(net.network(), net.broadcast(), new_prefix_len)
+}
+
+// --- Ipv4Net RFC 6890 predicates (whole network contained in reserved block) ---
+
+/// Return `true` iff the entire network lies in RFC 1918 private space.
+@inline
+pub fn Ipv4Net.is_private(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0x0A00_0000u32 }, prefix_len: 8u8 }.contains_net(net)
+        || Ipv4Net { addr: Ipv4Addr { bits: 0xAC10_0000u32 }, prefix_len: 12u8 }.contains_net(net)
+        || Ipv4Net { addr: Ipv4Addr { bits: 0xC0A8_0000u32 }, prefix_len: 16u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire network lies in `127.0.0.0/8`.
+@inline(always)
+pub fn Ipv4Net.is_loopback(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0x7F00_0000u32 }, prefix_len: 8u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire network lies in `169.254.0.0/16`.
+@inline(always)
+pub fn Ipv4Net.is_link_local(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0xA9FE_0000u32 }, prefix_len: 16u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire network lies in `224.0.0.0/4`.
+@inline(always)
+pub fn Ipv4Net.is_multicast(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0xE000_0000u32 }, prefix_len: 4u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire network lies in an RFC 5737 documentation block.
+@inline
+pub fn Ipv4Net.is_documentation(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0xC000_0200u32 }, prefix_len: 24u8 }.contains_net(net)
+        || Ipv4Net { addr: Ipv4Addr { bits: 0xC633_6400u32 }, prefix_len: 24u8 }.contains_net(net)
+        || Ipv4Net { addr: Ipv4Addr { bits: 0xCB00_7100u32 }, prefix_len: 24u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire network lies in CGNAT `100.64.0.0/10` (RFC 6598).
+@inline(always)
+pub fn Ipv4Net.is_cgnat(net: Ipv4Net) -> bool {
+    Ipv4Net { addr: Ipv4Addr { bits: 0x6440_0000u32 }, prefix_len: 10u8 }.contains_net(net)
+}
+
+/// Format `net` (`a.b.c.d/p`) into `dst[at..]` with 0 heap allocations (`<= 18` bytes).
+pub fn Ipv4Net.format_into(net: Ipv4Net, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let n: u64 = net.addr.format_into(mut dst, at)?
+    let p: u64 = write_byte_checked(0x2Fu8, mut dst, at + n)?
+    p = write_dec_u8_checked(net.prefix_len, mut dst, p)?
+    p - at
+}
+
+/// Append canonical `a.b.c.d/p` into `out`.
+pub fn Ipv4Net.push_into(net: Ipv4Net, mut out: std.bytes.Bytes) {
+    let buf: [u8; 24] = [0u8; 24]
+    let n: u64 = net.format_into(mut buf, 0u64) catch { FormatError { .. } => 0u64 }
+    out.push_bytes(buf[0u64..n])
+}
+
+/// Format `net` as `a.b.c.d/p`.
+pub fn Ipv4Net.to_str(net: Ipv4Net) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    net.push_into(mut out)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Ipv6Net
+// ---------------------------------------------------------------------------
+
+/// An IPv6 CIDR network address (`addr/prefix_len`, `prefix_len <= 128`).
+@derive(Copy, Eq, Show)
+pub struct Ipv6Net {
+    pub addr: Ipv6Addr
+    pub prefix_len: u8
+}
+
+impl std.Ord for Ipv6Net {
+    @inline(always)
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let c: Ordering = a.addr.cmp(b.addr)
+        if c == Ordering.Equal { a.prefix_len.cmp(b.prefix_len) } else { c }
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Ipv6Net {
+    @inline(always)
+    fn hash(v: Self) -> u64 {
+        hash_mix(std.Hash.hash(v.addr), v.prefix_len.to_u64())
+    }
+}
+
+/// Default IPv6 network (`::/0`), matching `ipnet::Ipv6Net::default()`.
+@inline(always)
+pub fn Ipv6Net.default() -> Ipv6Net {
+    Ipv6Net { addr: Ipv6Addr.unspecified(), prefix_len: 0u8 }
+}
+
+/// Construct an [[Ipv6Net]] from `addr` and `prefix_len` (`0..=128`).
+@inline(always)
+pub fn Ipv6Net.new(addr: Ipv6Addr, prefix_len: u8) -> Ipv6Net fails { PrefixLenError } {
+    if prefix_len > 128u8 {
+        fail PrefixLenError {}
+    }
+    Ipv6Net { addr: addr, prefix_len: prefix_len }
+}
+
+/// Construct an [[Ipv6Net]], trapping if `prefix_len > 128` (`ipnet::Ipv6Net::new_assert`).
+@inline(always)
+pub fn Ipv6Net.new_assert(addr: Ipv6Addr, prefix_len: u8) -> Ipv6Net requires prefix_len <= 128u8 {
+    Ipv6Net { addr: addr, prefix_len: prefix_len }
+}
+
+/// Construct a `/128` host network from an [[Ipv6Addr]].
+@inline(always)
+pub fn Ipv6Net.from_addr(addr: Ipv6Addr) -> Ipv6Net {
+    Ipv6Net { addr: addr, prefix_len: 128u8 }
+}
+
+/// Construct an [[Ipv6Net]] from `addr` and a contiguous `netmask`.
+/// Fails with [[PrefixLenError]] if `netmask` is non-contiguous.
+@inline
+pub fn Ipv6Net.with_netmask(addr: Ipv6Addr, netmask: Ipv6Addr) -> Ipv6Net fails { PrefixLenError } {
+    let prefix: u8 = ipv6_mask_to_prefix(netmask)?
+    Ipv6Net { addr: addr, prefix_len: prefix }
+}
+
+/// Parse a strict IPv6 CIDR `addr/prefix` from `data[start..end]` with 0 heap allocations.
+pub fn parse_ipv6_net_bytes(data: [u8], start: u64, end: u64) -> Ipv6Net fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let slash: u64 = find_slash_v6(data, start, end)
+    if slash >= end {
+        fail AddrParseError.new(.MissingPrefix)
+    }
+    let addr: Ipv6Addr = parse_ipv6_bytes(data, start, slash)?
+    let prefix: u8 = parse_prefix_bytes(data, slash + 1u64, end, 3u64, 129u32)?
+    Ipv6Net { addr: addr, prefix_len: prefix }
+}
+
+/// Parse an IPv6 CIDR or bare IPv6 host (defaulting to `/128`) from `data[start..end]`.
+pub fn parse_ipv6_net_bytes_default(data: [u8], start: u64, end: u64) -> Ipv6Net fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let slash: u64 = find_slash_v6(data, start, end)
+    if slash >= end {
+        let addr: Ipv6Addr = parse_ipv6_bytes(data, start, end)?
+        return Ipv6Net { addr: addr, prefix_len: 128u8 }
+    }
+    let addr: Ipv6Addr = parse_ipv6_bytes(data, start, slash)?
+    let prefix: u8 = parse_prefix_bytes(data, slash + 1u64, end, 3u64, 129u32)?
+    Ipv6Net { addr: addr, prefix_len: prefix }
+}
+
+/// Parse a strict IPv6 CIDR `addr/prefix` from `s` with 0 heap allocations.
+pub fn Ipv6Net.parse(s: str) -> Ipv6Net fails { AddrParseError } {
+    parse_ipv6_net_bytes(s, 0u64, s.len())?
+}
+
+/// Parse a strict IPv6 CIDR `addr/prefix` from `data` with 0 heap allocations.
+pub fn Ipv6Net.parse_bytes(data: [u8]) -> Ipv6Net fails { AddrParseError } {
+    parse_ipv6_net_bytes(data, 0u64, data.len())?
+}
+
+/// Parse an IPv6 CIDR or bare IPv6 host (defaulting to `/128`) from `s`.
+pub fn Ipv6Net.parse_with_default_prefix(s: str) -> Ipv6Net fails { AddrParseError } {
+    parse_ipv6_net_bytes_default(s, 0u64, s.len())?
+}
+
+/// Return the stored address (preserving host bits).
+@inline(always)
+pub fn Ipv6Net.addr(net: Ipv6Net) -> Ipv6Addr {
+    net.addr
+}
+
+/// Return the prefix length (`0..=128`).
+@inline(always)
+pub fn Ipv6Net.prefix_len(net: Ipv6Net) -> u8 {
+    net.prefix_len
+}
+
+/// Return the maximum valid prefix length (`128`).
+@inline(always)
+pub fn Ipv6Net.max_prefix_len(_net: Ipv6Net) -> u8 {
+    128u8
+}
+
+/// Return the IPv6 network mask.
+@inline
+pub fn Ipv6Net.netmask(net: Ipv6Net) -> Ipv6Addr {
+    let p: u8 = net.prefix_len
+    if p == 0u8 {
+        Ipv6Addr { hi: 0u64, lo: 0u64 }
+    } else if p <= 64u8 {
+        Ipv6Addr { hi: ALL64 << (64u64 - p.to_u64()), lo: 0u64 }
+    } else if p >= 128u8 {
+        Ipv6Addr { hi: ALL64, lo: ALL64 }
+    } else {
+        Ipv6Addr { hi: ALL64, lo: ALL64 << (128u64 - p.to_u64()) }
+    }
+}
+
+/// Return the IPv6 host mask (`~netmask`).
+@inline
+pub fn Ipv6Net.hostmask(net: Ipv6Net) -> Ipv6Addr {
+    let p: u8 = net.prefix_len
+    if p == 0u8 {
+        Ipv6Addr { hi: ALL64, lo: ALL64 }
+    } else if p < 64u8 {
+        Ipv6Addr { hi: ALL64 >> p.to_u64(), lo: ALL64 }
+    } else if p == 64u8 {
+        Ipv6Addr { hi: 0u64, lo: ALL64 }
+    } else if p < 128u8 {
+        Ipv6Addr { hi: 0u64, lo: ALL64 >> (p - 64u8).to_u64() }
+    } else {
+        Ipv6Addr { hi: 0u64, lo: 0u64 }
+    }
+}
+
+/// Return the IPv6 network address (`addr & netmask`).
+@inline(always)
+pub fn Ipv6Net.network(net: Ipv6Net) -> Ipv6Addr {
+    let m: Ipv6Addr = net.netmask()
+    Ipv6Addr { hi: net.addr.hi & m.hi, lo: net.addr.lo & m.lo }
+}
+
+/// Return the last IPv6 address in the prefix (`addr | hostmask`).
+@inline(always)
+pub fn Ipv6Net.broadcast(net: Ipv6Net) -> Ipv6Addr {
+    let h: Ipv6Addr = net.hostmask()
+    Ipv6Addr { hi: net.addr.hi | h.hi, lo: net.addr.lo | h.lo }
+}
+
+/// Return a copy of `net` with host bits zeroed (`network/prefix_len`).
+@inline(always)
+pub fn Ipv6Net.trunc(net: Ipv6Net) -> Ipv6Net {
+    Ipv6Net { addr: net.network(), prefix_len: net.prefix_len }
+}
+
+/// Return `true` iff `net` has a valid prefix length (`<= 128`) and contiguous netmask.
+@inline(always)
+pub fn Ipv6Net.is_valid_netmask(net: Ipv6Net) -> bool {
+    net.prefix_len <= 128u8 && net.netmask().is_valid_netmask()
+}
+
+/// Return `true` iff `net` contains `ip`.
+@inline(always)
+pub fn Ipv6Net.contains_ip(net: Ipv6Net, ip: Ipv6Addr) -> bool {
+    let m: Ipv6Addr = net.netmask()
+    (((ip.hi ^ net.addr.hi) & m.hi) | ((ip.lo ^ net.addr.lo) & m.lo)) == 0u64
+}
+
+/// Return `true` iff `net` completely contains `other`.
+@inline(always)
+pub fn Ipv6Net.contains_net(net: Ipv6Net, other: Ipv6Net) -> bool {
+    net.prefix_len <= other.prefix_len && net.contains_ip(other.addr)
+}
+
+/// Return the truncated parent supernet (`prefix_len - 1`), or `.None` for `/0`.
+@inline
+pub fn Ipv6Net.supernet(net: Ipv6Net) -> Option<Ipv6Net> {
+    if net.prefix_len == 0u8 {
+        return .None
+    }
+    let parent: Ipv6Net = Ipv6Net { addr: net.addr, prefix_len: net.prefix_len - 1u8 }
+    .Some(parent.trunc())
+}
+
+/// Return `true` iff `net` and `other` share the same `prefix_len > 0` and supernet
+/// (matching `ipnet 2.12.3`).
+@inline
+pub fn Ipv6Net.is_sibling(net: Ipv6Net, other: Ipv6Net) -> bool {
+    if net.prefix_len == 0u8 || net.prefix_len != other.prefix_len {
+        return false
+    }
+    let parent: Ipv6Net = Ipv6Net { addr: net.addr, prefix_len: net.prefix_len - 1u8 }
+    parent.contains_net(other)
+}
+
+/// Return a zero-allocation iterator over all addresses in `net` (`[network..=broadcast]`),
+/// matching `ipnet 2.12.3` (IPv6 has no network/broadcast host exclusions).
+@inline(always)
+pub fn Ipv6Net.hosts(net: Ipv6Net) -> Ipv6AddrRange {
+    Ipv6AddrRange.new(net.network(), net.broadcast())
+}
+
+/// Return a zero-allocation iterator over all subnets of `net` with prefix length
+/// `new_prefix_len`. Fails with [[PrefixLenError]] if `new_prefix_len < net.prefix_len`
+/// or `new_prefix_len > 128`.
+@inline
+pub fn Ipv6Net.subnets(net: Ipv6Net, new_prefix_len: u8) -> Ipv6Subnets fails { PrefixLenError } {
+    if net.prefix_len > new_prefix_len || new_prefix_len > 128u8 {
+        fail PrefixLenError {}
+    }
+    Ipv6Subnets.new(net.network(), net.broadcast(), new_prefix_len)
+}
+
+// --- Ipv6Net RFC 6890 predicates ---
+
+/// Return `true` iff the entire prefix lies in Unique Local `fc00::/7` (RFC 4193).
+@inline(always)
+pub fn Ipv6Net.is_private(net: Ipv6Net) -> bool {
+    Ipv6Net { addr: Ipv6Addr { hi: 0xFC00_0000_0000_0000u64, lo: 0u64 }, prefix_len: 7u8 }.contains_net(net)
+}
+
+/// Return `true` iff the network is `::1/128`.
+@inline(always)
+pub fn Ipv6Net.is_loopback(net: Ipv6Net) -> bool {
+    net.prefix_len == 128u8 && net.addr.is_loopback()
+}
+
+/// Return `true` iff the entire prefix lies in `fe80::/10`.
+@inline(always)
+pub fn Ipv6Net.is_link_local(net: Ipv6Net) -> bool {
+    Ipv6Net { addr: Ipv6Addr { hi: 0xFE80_0000_0000_0000u64, lo: 0u64 }, prefix_len: 10u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire prefix lies in `ff00::/8`.
+@inline(always)
+pub fn Ipv6Net.is_multicast(net: Ipv6Net) -> bool {
+    Ipv6Net { addr: Ipv6Addr { hi: 0xFF00_0000_0000_0000u64, lo: 0u64 }, prefix_len: 8u8 }.contains_net(net)
+}
+
+/// Return `true` iff the entire prefix lies in `2001:db8::/32`.
+@inline(always)
+pub fn Ipv6Net.is_documentation(net: Ipv6Net) -> bool {
+    Ipv6Net { addr: Ipv6Addr { hi: 0x2001_0DB8_0000_0000u64, lo: 0u64 }, prefix_len: 32u8 }.contains_net(net)
+}
+
+/// Return `false` for IPv6 (CGNAT RFC 6598 is IPv4-only).
+@inline(always)
+pub fn Ipv6Net.is_cgnat(_net: Ipv6Net) -> bool {
+    false
+}
+
+/// Format `net` (`<rfc5952-addr>/p`) into `dst[at..]` with 0 heap allocations (`<= 49` bytes).
+pub fn Ipv6Net.format_into(net: Ipv6Net, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let n: u64 = net.addr.format_into(mut dst, at)?
+    let p: u64 = write_byte_checked(0x2Fu8, mut dst, at + n)?
+    p = write_dec_u8_checked(net.prefix_len, mut dst, p)?
+    p - at
+}
+
+/// Append canonical `<rfc5952-addr>/p` into `out`.
+pub fn Ipv6Net.push_into(net: Ipv6Net, mut out: std.bytes.Bytes) {
+    let buf: [u8; 56] = [0u8; 56]
+    let n: u64 = net.format_into(mut buf, 0u64) catch { FormatError { .. } => 0u64 }
+    out.push_bytes(buf[0u64..n])
+}
+
+/// Format `net` as `<rfc5952-addr>/p`.
+pub fn Ipv6Net.to_str(net: Ipv6Net) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(49u64)
+    net.push_into(mut out)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// IpNet (V4 | V6)
+// ---------------------------------------------------------------------------
+
+/// An IP CIDR network address, either IPv4 or IPv6.
+@derive(Copy, Eq, Show)
+pub enum IpNet {
+    V4 { pub net: Ipv4Net }
+    V6 { pub net: Ipv6Net }
+}
+
+impl std.Ord for IpNet {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .V4 { net: a4 } => match b {
+                .V4 { net: b4 } => std.Ord.cmp(a4, b4),
+                .V6 { .. } => Ordering.Less,
+            },
+            .V6 { net: a6 } => match b {
+                .V4 { .. } => Ordering.Greater,
+                .V6 { net: b6 } => std.Ord.cmp(a6, b6),
+            },
+        }
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for IpNet {
+    @inline
+    fn hash(v: Self) -> u64 {
+        match v {
+            .V4 { net } => hash_mix(std.Hash.hash(net), 4u64),
+            .V6 { net } => hash_mix(std.Hash.hash(net), 6u64),
+        }
+    }
+}
+
+/// Default `IpNet` (`0.0.0.0/0`), matching `ipnet::IpNet::default()`.
+@inline(always)
+pub fn IpNet.default() -> IpNet {
+    .V4 { net: Ipv4Net.default() }
+}
+
+/// Construct an [[IpNet]] from an [[IpAddr]] and `prefix_len`.
+pub fn IpNet.new(ip: IpAddr, prefix_len: u8) -> IpNet fails { PrefixLenError } {
+    match ip {
+        .V4 { addr } => .V4 { net: Ipv4Net.new(addr, prefix_len)? },
+        .V6 { addr } => .V6 { net: Ipv6Net.new(addr, prefix_len)? },
+    }
+}
+
+/// Construct an [[IpNet]], trapping if `prefix_len` exceeds the address family's limit.
+pub fn IpNet.new_assert(ip: IpAddr, prefix_len: u8) -> IpNet {
+    match ip {
+        .V4 { addr } => .V4 { net: Ipv4Net.new_assert(addr, prefix_len) },
+        .V6 { addr } => .V6 { net: Ipv6Net.new_assert(addr, prefix_len) },
+    }
+}
+
+/// Construct a host network (`/32` or `/128`) from an [[IpAddr]].
+pub fn IpNet.from_addr(ip: IpAddr) -> IpNet {
+    match ip {
+        .V4 { addr } => .V4 { net: Ipv4Net.from_addr(addr) },
+        .V6 { addr } => .V6 { net: Ipv6Net.from_addr(addr) },
+    }
+}
+
+/// Construct an [[IpNet]] from `ip` and a matching-family contiguous `netmask`.
+/// Matches `ipnet::IpNet::with_netmask`: computes `ip_mask_to_prefix(netmask)?` then `IpNet.new(ip, prefix)`.
+pub fn IpNet.with_netmask(ip: IpAddr, netmask: IpAddr) -> IpNet fails { PrefixLenError } {
+    let prefix: u8 = ip_mask_to_prefix(netmask)?
+    IpNet.new(ip, prefix)?
+}
+
+/// Parse a strict IPv4 or IPv6 CIDR `addr/prefix` from `data[start..end]` with 0 heap allocations.
+pub fn parse_ip_net_bytes(data: [u8], start: u64, end: u64) -> IpNet fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    if std.bytes.find_byte(data, start, end, 0x3Au8) < end {
+        .V6 { net: parse_ipv6_net_bytes(data, start, end)? }
+    } else {
+        .V4 { net: parse_ipv4_net_bytes(data, start, end)? }
+    }
+}
+
+/// Parse an IPv4/IPv6 CIDR or bare host IP (defaulting to `/32` or `/128`) from `data[start..end]`.
+pub fn parse_ip_net_bytes_default(data: [u8], start: u64, end: u64) -> IpNet fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    if std.bytes.find_byte(data, start, end, 0x3Au8) < end {
+        .V6 { net: parse_ipv6_net_bytes_default(data, start, end)? }
+    } else {
+        .V4 { net: parse_ipv4_net_bytes_default(data, start, end)? }
+    }
+}
+
+/// Parse a strict IPv4 or IPv6 CIDR from `s` with 0 heap allocations.
+pub fn IpNet.parse(s: str) -> IpNet fails { AddrParseError } {
+    parse_ip_net_bytes(s, 0u64, s.len())?
+}
+
+/// Parse a strict IPv4 or IPv6 CIDR from `data` with 0 heap allocations.
+pub fn IpNet.parse_bytes(data: [u8]) -> IpNet fails { AddrParseError } {
+    parse_ip_net_bytes(data, 0u64, data.len())?
+}
+
+/// Parse an IPv4/IPv6 CIDR or bare host IP (defaulting to `/32` or `/128`) from `s`.
+pub fn IpNet.parse_with_default_prefix(s: str) -> IpNet fails { AddrParseError } {
+    parse_ip_net_bytes_default(s, 0u64, s.len())?
+}
+
+/// Return the stored [[IpAddr]].
+pub fn IpNet.addr(n: IpNet) -> IpAddr {
+    match n { .V4 { net } => .V4 { addr: net.addr }, .V6 { net } => .V6 { addr: net.addr } }
+}
+
+/// Return the prefix length.
+pub fn IpNet.prefix_len(n: IpNet) -> u8 {
+    match n { .V4 { net } => net.prefix_len, .V6 { net } => net.prefix_len }
+}
+
+/// Return the maximum prefix length (`32` for IPv4, `128` for IPv6).
+pub fn IpNet.max_prefix_len(n: IpNet) -> u8 {
+    match n { .V4 { .. } => 32u8, .V6 { .. } => 128u8 }
+}
+
+/// Return the network mask as an [[IpAddr]].
+pub fn IpNet.netmask(n: IpNet) -> IpAddr {
+    match n { .V4 { net } => .V4 { addr: net.netmask() }, .V6 { net } => .V6 { addr: net.netmask() } }
+}
+
+/// Return the host mask as an [[IpAddr]].
+pub fn IpNet.hostmask(n: IpNet) -> IpAddr {
+    match n { .V4 { net } => .V4 { addr: net.hostmask() }, .V6 { net } => .V6 { addr: net.hostmask() } }
+}
+
+/// Return the network address as an [[IpAddr]].
+pub fn IpNet.network(n: IpNet) -> IpAddr {
+    match n { .V4 { net } => .V4 { addr: net.network() }, .V6 { net } => .V6 { addr: net.network() } }
+}
+
+/// Return the broadcast / last address as an [[IpAddr]].
+pub fn IpNet.broadcast(n: IpNet) -> IpAddr {
+    match n { .V4 { net } => .V4 { addr: net.broadcast() }, .V6 { net } => .V6 { addr: net.broadcast() } }
+}
+
+/// Return a truncated copy of `n` (`network/prefix_len`).
+pub fn IpNet.trunc(n: IpNet) -> IpNet {
+    match n { .V4 { net } => .V4 { net: net.trunc() }, .V6 { net } => .V6 { net: net.trunc() } }
+}
+
+/// Return `true` iff `n` has a valid prefix length and contiguous netmask.
+pub fn IpNet.is_valid_netmask(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_valid_netmask(), .V6 { net } => net.is_valid_netmask() }
+}
+
+/// Return `true` iff `n` contains `ip` (always `false` across address families).
+pub fn IpNet.contains_ip(n: IpNet, ip: IpAddr) -> bool {
+    match n {
+        .V4 { net } => match ip { .V4 { addr } => net.contains_ip(addr), .V6 { .. } => false },
+        .V6 { net } => match ip { .V4 { .. } => false, .V6 { addr } => net.contains_ip(addr) },
+    }
+}
+
+/// Return `true` iff `n` contains `other` (always `false` across address families).
+pub fn IpNet.contains_net(n: IpNet, other: IpNet) -> bool {
+    match n {
+        .V4 { net: a } => match other { .V4 { net: b } => a.contains_net(b), .V6 { .. } => false },
+        .V6 { net: a } => match other { .V4 { .. } => false, .V6 { net: b } => a.contains_net(b) },
+    }
+}
+
+/// Return the truncated parent supernet, or `.None` for `/0`.
+pub fn IpNet.supernet(n: IpNet) -> Option<IpNet> {
+    match n {
+        .V4 { net } => match net.supernet() { .Some(s) => .Some(.V4 { net: s }), .None => .None },
+        .V6 { net } => match net.supernet() { .Some(s) => .Some(.V6 { net: s }), .None => .None },
+    }
+}
+
+/// Return `true` iff `n` and `other` are same-family siblings sharing a supernet.
+pub fn IpNet.is_sibling(n: IpNet, other: IpNet) -> bool {
+    match n {
+        .V4 { net: a } => match other { .V4 { net: b } => a.is_sibling(b), .V6 { .. } => false },
+        .V6 { net: a } => match other { .V4 { .. } => false, .V6 { net: b } => a.is_sibling(b) },
+    }
+}
+
+/// Return a zero-allocation iterator over host addresses in `n`.
+pub fn IpNet.hosts(n: IpNet) -> IpAddrRange {
+    match n {
+        .V4 { net } => .V4 { range: net.hosts() },
+        .V6 { net } => .V6 { range: net.hosts() },
+    }
+}
+
+/// Return a zero-allocation iterator over subnets of `n` with `new_prefix_len`.
+pub fn IpNet.subnets(n: IpNet, new_prefix_len: u8) -> IpSubnets fails { PrefixLenError } {
+    match n {
+        .V4 { net } => .V4 { subnets: net.subnets(new_prefix_len)? },
+        .V6 { net } => .V6 { subnets: net.subnets(new_prefix_len)? },
+    }
+}
+
+/// RFC 6890 private predicate on [[IpNet]].
+pub fn IpNet.is_private(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_private(), .V6 { net } => net.is_private() }
+}
+
+/// RFC 6890 loopback predicate on [[IpNet]].
+pub fn IpNet.is_loopback(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_loopback(), .V6 { net } => net.is_loopback() }
+}
+
+/// RFC 6890 link-local predicate on [[IpNet]].
+pub fn IpNet.is_link_local(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_link_local(), .V6 { net } => net.is_link_local() }
+}
+
+/// RFC 6890 multicast predicate on [[IpNet]].
+pub fn IpNet.is_multicast(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_multicast(), .V6 { net } => net.is_multicast() }
+}
+
+/// RFC 6890 documentation predicate on [[IpNet]].
+pub fn IpNet.is_documentation(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_documentation(), .V6 { net } => net.is_documentation() }
+}
+
+/// RFC 6598 CGNAT predicate on [[IpNet]].
+pub fn IpNet.is_cgnat(n: IpNet) -> bool {
+    match n { .V4 { net } => net.is_cgnat(), .V6 { net } => net.is_cgnat() }
+}
+
+/// Format `n` into `dst[at..]` with 0 heap allocations.
+pub fn IpNet.format_into(n: IpNet, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    match n {
+        .V4 { net } => net.format_into(mut dst, at)?,
+        .V6 { net } => net.format_into(mut dst, at)?,
+    }
+}
+
+/// Append canonical `n` into `out`.
+pub fn IpNet.push_into(n: IpNet, mut out: std.bytes.Bytes) {
+    match n {
+        .V4 { net } => net.push_into(mut out),
+        .V6 { net } => net.push_into(mut out),
+    }
+}
+
+/// Format `n` as a canonical `str`.
+pub fn IpNet.to_str(n: IpNet) -> str {
+    match n {
+        .V4 { net } => net.to_str(),
+        .V6 { net } => net.to_str(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Address Range Iterators (Fused + Double-Ended)
+// ---------------------------------------------------------------------------
+
+/// Inclusive fused double-ended iterator over a range of [[Ipv4Addr]] values.
+@derive(Copy, Eq, Show)
+pub struct Ipv4AddrRange {
+    pub start: Ipv4Addr
+    pub end: Ipv4Addr
+}
+
+/// Construct an inclusive [[Ipv4AddrRange]] from `start` through `end`.
+@inline(always)
+pub fn Ipv4AddrRange.new(start: Ipv4Addr, end: Ipv4Addr) -> Ipv4AddrRange {
+    Ipv4AddrRange { start: start, end: end }
+}
+
+/// Return `true` if no addresses remain in `r`.
+@inline(always)
+pub fn Ipv4AddrRange.is_empty(r: Ipv4AddrRange) -> bool {
+    r.start.bits > r.end.bits
+}
+
+/// Exact count of remaining IPv4 addresses (`0..=4_294_967_296`), never overflows.
+@inline(always)
+pub fn Ipv4AddrRange.count_u64(r: Ipv4AddrRange) -> u64 {
+    if r.start.bits > r.end.bits {
+        0u64
+    } else {
+        (r.end.bits - r.start.bits).to_u64() + 1u64
+    }
+}
+
+/// Return the smallest address in `r`, or `.None` if empty.
+@inline(always)
+pub fn Ipv4AddrRange.min(r: Ipv4AddrRange) -> Option<Ipv4Addr> {
+    if r.start.bits <= r.end.bits { .Some(r.start) } else { .None }
+}
+
+/// Return the largest address in `r`, or `.None` if empty.
+@inline(always)
+pub fn Ipv4AddrRange.max(r: Ipv4AddrRange) -> Option<Ipv4Addr> {
+    if r.start.bits <= r.end.bits { .Some(r.end) } else { .None }
+}
+
+/// Alias of [[Ipv4AddrRange.max]].
+@inline(always)
+pub fn Ipv4AddrRange.last(r: Ipv4AddrRange) -> Option<Ipv4Addr> {
+    r.max()
+}
+
+/// Advance from the back of the range, matching `DoubleEndedIterator::next_back`.
+@inline
+pub fn Ipv4AddrRange.next_back(mut r: Ipv4AddrRange) -> Option<Ipv4Addr> {
+    if r.start.bits < r.end.bits {
+        let cur: Ipv4Addr = r.end
+        r.end = Ipv4Addr { bits: cur.bits - 1u32 }
+        .Some(cur)
+    } else if r.start.bits == r.end.bits {
+        let cur: Ipv4Addr = r.start
+        r.start = Ipv4Addr { bits: 1u32 }
+        r.end = Ipv4Addr { bits: 0u32 }
+        .Some(cur)
+    } else {
+        .None
+    }
+}
+
+/// Advance by `n` steps from the front in O(1), matching `Iterator::nth`.
+@inline
+pub fn Ipv4AddrRange.nth(mut r: Ipv4AddrRange, n: u64) -> Option<Ipv4Addr> {
+    let count: u64 = r.count_u64()
+    if n >= count {
+        r.start = Ipv4Addr { bits: 1u32 }
+        r.end = Ipv4Addr { bits: 0u32 }
+        return .None
+    }
+    if n == count - 1u64 {
+        let out: Ipv4Addr = r.end
+        r.start = Ipv4Addr { bits: 1u32 }
+        r.end = Ipv4Addr { bits: 0u32 }
+        return .Some(out)
+    }
+    let nth_ip: Ipv4Addr = r.start.saturating_add(n.to_u32())
+    r.start = nth_ip.saturating_add(1u32)
+    .Some(nth_ip)
+}
+
+/// Advance by `n` steps from the back in O(1), matching `DoubleEndedIterator::nth_back`.
+@inline
+pub fn Ipv4AddrRange.nth_back(mut r: Ipv4AddrRange, n: u64) -> Option<Ipv4Addr> {
+    let count: u64 = r.count_u64()
+    if n >= count {
+        r.start = Ipv4Addr { bits: 1u32 }
+        r.end = Ipv4Addr { bits: 0u32 }
+        return .None
+    }
+    if n == count - 1u64 {
+        let out: Ipv4Addr = r.start
+        r.start = Ipv4Addr { bits: 1u32 }
+        r.end = Ipv4Addr { bits: 0u32 }
+        return .Some(out)
+    }
+    let nth_ip: Ipv4Addr = r.end.saturating_sub(n.to_u32())
+    r.end = nth_ip.saturating_sub(1u32)
+    .Some(nth_ip)
+}
+
+impl std.Iter<Ipv4Addr> for Ipv4AddrRange {
+    @inline
+    fn next(mut r: Self) -> Option<Ipv4Addr> {
+        if r.start.bits < r.end.bits {
+            let cur: Ipv4Addr = r.start
+            r.start = Ipv4Addr { bits: cur.bits + 1u32 }
+            .Some(cur)
+        } else if r.start.bits == r.end.bits {
+            let cur: Ipv4Addr = r.start
+            r.start = Ipv4Addr { bits: 1u32 }
+            r.end = Ipv4Addr { bits: 0u32 }
+            .Some(cur)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Inclusive fused double-ended iterator over a range of [[Ipv6Addr]] values.
+@derive(Copy, Eq, Show)
+pub struct Ipv6AddrRange {
+    pub start: Ipv6Addr
+    pub end: Ipv6Addr
+}
+
+/// Construct an inclusive [[Ipv6AddrRange]] from `start` through `end`.
+@inline(always)
+pub fn Ipv6AddrRange.new(start: Ipv6Addr, end: Ipv6Addr) -> Ipv6AddrRange {
+    Ipv6AddrRange { start: start, end: end }
+}
+
+/// Return `true` if no addresses remain in `r`.
+@inline(always)
+pub fn Ipv6AddrRange.is_empty(r: Ipv6AddrRange) -> bool {
+    r.start.cmp(r.end) == Ordering.Greater
+}
+
+/// Return the exact 128-bit count `(hi, lo)` of remaining addresses, or `.None`
+/// only when the range covers all `2^128` addresses (`::..=ffff:...:ffff`).
+@inline
+pub fn Ipv6AddrRange.count_u128(r: Ipv6AddrRange) -> Option<(u64, u64)> {
+    let ord: Ordering = r.start.cmp(r.end)
+    if ord == Ordering.Greater {
+        return .Some((0u64, 0u64))
+    }
+    if ord == Ordering.Equal {
+        return .Some((0u64, 1u64))
+    }
+    if r.start.hi == 0u64 && r.start.lo == 0u64 && r.end.hi == ALL64 && r.end.lo == ALL64 {
+        return .None
+    }
+    let (dhi, dlo) = r.end.saturating_sub_addr(r.start)
+    let (lo, c) = std.u64.carrying_add(dlo, 1u64, false)
+    let (hi, _) = std.u64.carrying_add(dhi, 0u64, c)
+    .Some((hi, lo))
+}
+
+/// Return the smallest address in `r`, or `.None` if empty.
+@inline(always)
+pub fn Ipv6AddrRange.min(r: Ipv6AddrRange) -> Option<Ipv6Addr> {
+    if r.start.cmp(r.end) != Ordering.Greater { .Some(r.start) } else { .None }
+}
+
+/// Return the largest address in `r`, or `.None` if empty.
+@inline(always)
+pub fn Ipv6AddrRange.max(r: Ipv6AddrRange) -> Option<Ipv6Addr> {
+    if r.start.cmp(r.end) != Ordering.Greater { .Some(r.end) } else { .None }
+}
+
+/// Alias of [[Ipv6AddrRange.max]].
+@inline(always)
+pub fn Ipv6AddrRange.last(r: Ipv6AddrRange) -> Option<Ipv6Addr> {
+    r.max()
+}
+
+/// Advance from the back of the IPv6 range, matching `DoubleEndedIterator::next_back`.
+@inline
+pub fn Ipv6AddrRange.next_back(mut r: Ipv6AddrRange) -> Option<Ipv6Addr> {
+    let ord: Ordering = r.start.cmp(r.end)
+    if ord == Ordering.Less {
+        let cur: Ipv6Addr = r.end
+        r.end = cur.saturating_sub_u64(1u64)
+        .Some(cur)
+    } else if ord == Ordering.Equal {
+        let cur: Ipv6Addr = r.start
+        r.start = Ipv6Addr.localhost()
+        r.end = Ipv6Addr.unspecified()
+        .Some(cur)
+    } else {
+        .None
+    }
+}
+
+/// Advance by `n` steps from the front in O(1), matching `Iterator::nth`.
+@inline
+pub fn Ipv6AddrRange.nth(mut r: Ipv6AddrRange, n: u64) -> Option<Ipv6Addr> {
+    match r.count_u128() {
+        .Some(cnt) => {
+            let chi: u64 = cnt.0
+            let clo: u64 = cnt.1
+            if chi == 0u64 && n >= clo {
+                r.start = Ipv6Addr.localhost()
+                r.end = Ipv6Addr.unspecified()
+                return .None
+            }
+            if chi == 0u64 && n == clo - 1u64 {
+                let out: Ipv6Addr = r.end
+                r.start = Ipv6Addr.localhost()
+                r.end = Ipv6Addr.unspecified()
+                return .Some(out)
+            }
+            let nth_ip: Ipv6Addr = r.start.saturating_add_u64(n)
+            r.start = nth_ip.saturating_add_u64(1u64)
+            .Some(nth_ip)
+        },
+        .None => {
+            // Range has 2^128 elements; any u64 n is strictly less than 2^128 - 1.
+            let nth_ip: Ipv6Addr = r.start.saturating_add_u64(n)
+            r.start = nth_ip.saturating_add_u64(1u64)
+            .Some(nth_ip)
+        },
+    }
+}
+
+/// Advance by `n` steps from the back in O(1), matching `DoubleEndedIterator::nth_back`.
+@inline
+pub fn Ipv6AddrRange.nth_back(mut r: Ipv6AddrRange, n: u64) -> Option<Ipv6Addr> {
+    match r.count_u128() {
+        .Some(cnt) => {
+            let chi: u64 = cnt.0
+            let clo: u64 = cnt.1
+            if chi == 0u64 && n >= clo {
+                r.start = Ipv6Addr.localhost()
+                r.end = Ipv6Addr.unspecified()
+                return .None
+            }
+            if chi == 0u64 && n == clo - 1u64 {
+                let out: Ipv6Addr = r.start
+                r.start = Ipv6Addr.localhost()
+                r.end = Ipv6Addr.unspecified()
+                return .Some(out)
+            }
+            let nth_ip: Ipv6Addr = r.end.saturating_sub_u64(n)
+            r.end = nth_ip.saturating_sub_u64(1u64)
+            .Some(nth_ip)
+        },
+        .None => {
+            let nth_ip: Ipv6Addr = r.end.saturating_sub_u64(n)
+            r.end = nth_ip.saturating_sub_u64(1u64)
+            .Some(nth_ip)
+        },
+    }
+}
+
+impl std.Iter<Ipv6Addr> for Ipv6AddrRange {
+    @inline
+    fn next(mut r: Self) -> Option<Ipv6Addr> {
+        let ord: Ordering = r.start.cmp(r.end)
+        if ord == Ordering.Less {
+            let cur: Ipv6Addr = r.start
+            r.start = cur.saturating_add_u64(1u64)
+            .Some(cur)
+        } else if ord == Ordering.Equal {
+            let cur: Ipv6Addr = r.start
+            r.start = Ipv6Addr.localhost()
+            r.end = Ipv6Addr.unspecified()
+            .Some(cur)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Fused double-ended iterator over either an IPv4 or IPv6 address range.
+@derive(Copy, Eq, Show)
+pub enum IpAddrRange {
+    V4 { pub range: Ipv4AddrRange }
+    V6 { pub range: Ipv6AddrRange }
+}
+
+/// Return `true` if the address range is empty.
+pub fn IpAddrRange.is_empty(r: IpAddrRange) -> bool {
+    match r { .V4 { range } => range.is_empty(), .V6 { range } => range.is_empty() }
+}
+
+/// Return the smallest address in `r`, or `.None` if empty.
+pub fn IpAddrRange.min(r: IpAddrRange) -> Option<IpAddr> {
+    match r {
+        .V4 { range } => match range.min() { .Some(a) => .Some(.V4 { addr: a }), .None => .None },
+        .V6 { range } => match range.min() { .Some(a) => .Some(.V6 { addr: a }), .None => .None },
+    }
+}
+
+/// Return the largest address in `r`, or `.None` if empty.
+pub fn IpAddrRange.max(r: IpAddrRange) -> Option<IpAddr> {
+    match r {
+        .V4 { range } => match range.max() { .Some(a) => .Some(.V4 { addr: a }), .None => .None },
+        .V6 { range } => match range.max() { .Some(a) => .Some(.V6 { addr: a }), .None => .None },
+    }
+}
+
+/// Advance from the back of the range.
+pub fn IpAddrRange.next_back(mut r: IpAddrRange) -> Option<IpAddr> {
+    match r {
+        .V4 { range } => {
+            let cur: Ipv4AddrRange = range
+            let res: Option<Ipv4Addr> = cur.next_back()
+            r = .V4 { range: cur }
+            match res { .Some(a) => .Some(.V4 { addr: a }), .None => .None }
+        },
+        .V6 { range } => {
+            let cur: Ipv6AddrRange = range
+            let res: Option<Ipv6Addr> = cur.next_back()
+            r = .V6 { range: cur }
+            match res { .Some(a) => .Some(.V6 { addr: a }), .None => .None }
+        },
+    }
+}
+
+impl std.Iter<IpAddr> for IpAddrRange {
+    @inline
+    fn next(mut r: Self) -> Option<IpAddr> {
+        match r {
+            .V4 { range } => {
+                let cur: Ipv4AddrRange = range
+                let res: Option<Ipv4Addr> = cur.next()
+                r = .V4 { range: cur }
+                match res { .Some(a) => .Some(.V4 { addr: a }), .None => .None }
+            },
+            .V6 { range } => {
+                let cur: Ipv6AddrRange = range
+                let res: Option<Ipv6Addr> = cur.next()
+                r = .V6 { range: cur }
+                match res { .Some(a) => .Some(.V6 { addr: a }), .None => .None }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Subnets Iterators (Exact `ipnet 2.12.3` semantics)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn next_ipv4_subnet(start: Ipv4Addr, end: Ipv4Addr, min_prefix_len: u8) -> Ipv4Net {
+    let range: u32 = end.bits - start.bits
+    let range_lz: u32 = range.leading_zeros()
+    let range_to: u32 = (range ^ ALL32).trailing_zeros()
+    let range_pl: u32 = if range_lz + range_to == 32u32 { range_lz } else { range_lz + 1u32 }
+    let start_pl: u32 = 32u32 - start.bits.trailing_zeros()
+    let pl: u8 = if range_pl >= start_pl { range_pl.to_u8() } else { start_pl.to_u8() }
+    let final_pl: u8 = if pl >= min_prefix_len { pl } else { min_prefix_len }
+    Ipv4Net { addr: start, prefix_len: final_pl }
+}
+
+/// Fused zero-allocation iterator generating the largest valid IPv4 CIDR blocks
+/// covering `[start..=end]` with prefix length `>= min_prefix_len`.
+@derive(Copy, Eq, Show)
+pub struct Ipv4Subnets {
+    pub start: Ipv4Addr
+    pub end: Ipv4Addr
+    pub min_prefix_len: u8
+}
+
+/// Construct an [[Ipv4Subnets]] iterator covering `[start..=end]`.
+@inline(always)
+pub fn Ipv4Subnets.new(start: Ipv4Addr, end: Ipv4Addr, min_prefix_len: u8) -> Ipv4Subnets {
+    Ipv4Subnets { start: start, end: end, min_prefix_len: min_prefix_len }
+}
+
+impl std.Iter<Ipv4Net> for Ipv4Subnets {
+    @inline
+    fn next(mut s: Self) -> Option<Ipv4Net> {
+        if s.start.bits < s.end.bits {
+            let nxt: Ipv4Net = next_ipv4_subnet(s.start, s.end, s.min_prefix_len)
+            let bcast: Ipv4Addr = nxt.broadcast()
+            s.start = bcast.saturating_add(1u32)
+            if s.start == bcast {
+                s.end = Ipv4Addr.unspecified()
+            }
+            .Some(nxt)
+        } else if s.start.bits == s.end.bits {
+            let nxt: Ipv4Net = next_ipv4_subnet(s.start, s.end, s.min_prefix_len)
+            let bcast: Ipv4Addr = nxt.broadcast()
+            s.start = bcast.saturating_add(1u32)
+            s.end = Ipv4Addr.unspecified()
+            .Some(nxt)
+        } else {
+            .None
+        }
+    }
+}
+
+@inline
+priv fn next_ipv6_subnet(start: Ipv6Addr, end: Ipv6Addr, min_prefix_len: u8) -> Ipv6Net {
+    let (rhi, rlo) = end.saturating_sub_addr(start)
+    let range: Ipv6Addr = Ipv6Addr { hi: rhi, lo: rlo }
+    let range_lz: u32 = range.leading_zeros()
+    let range_to: u32 = range.trailing_ones()
+    let range_pl: u32 = if range_lz + range_to == 128u32 { range_lz } else { range_lz + 1u32 }
+    let start_pl: u32 = 128u32 - start.trailing_zeros()
+    let pl: u8 = if range_pl >= start_pl { range_pl.to_u8() } else { start_pl.to_u8() }
+    let final_pl: u8 = if pl >= min_prefix_len { pl } else { min_prefix_len }
+    Ipv6Net { addr: start, prefix_len: final_pl }
+}
+
+/// Fused zero-allocation iterator generating the largest valid IPv6 CIDR blocks
+/// covering `[start..=end]` with prefix length `>= min_prefix_len`.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Subnets {
+    pub start: Ipv6Addr
+    pub end: Ipv6Addr
+    pub min_prefix_len: u8
+}
+
+/// Construct an [[Ipv6Subnets]] iterator covering `[start..=end]`.
+@inline(always)
+pub fn Ipv6Subnets.new(start: Ipv6Addr, end: Ipv6Addr, min_prefix_len: u8) -> Ipv6Subnets {
+    Ipv6Subnets { start: start, end: end, min_prefix_len: min_prefix_len }
+}
+
+impl std.Iter<Ipv6Net> for Ipv6Subnets {
+    @inline
+    fn next(mut s: Self) -> Option<Ipv6Net> {
+        let ord: Ordering = s.start.cmp(s.end)
+        if ord == Ordering.Less {
+            let nxt: Ipv6Net = next_ipv6_subnet(s.start, s.end, s.min_prefix_len)
+            let bcast: Ipv6Addr = nxt.broadcast()
+            s.start = bcast.saturating_add_u64(1u64)
+            if s.start == bcast {
+                s.end = Ipv6Addr.unspecified()
+            }
+            .Some(nxt)
+        } else if ord == Ordering.Equal {
+            let nxt: Ipv6Net = next_ipv6_subnet(s.start, s.end, s.min_prefix_len)
+            let bcast: Ipv6Addr = nxt.broadcast()
+            s.start = bcast.saturating_add_u64(1u64)
+            s.end = Ipv6Addr.unspecified()
+            .Some(nxt)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Fused zero-allocation iterator over either IPv4 or IPv6 subnets.
+@derive(Copy, Eq, Show)
+pub enum IpSubnets {
+    V4 { pub subnets: Ipv4Subnets }
+    V6 { pub subnets: Ipv6Subnets }
+}
+
+impl std.Iter<IpNet> for IpSubnets {
+    @inline
+    fn next(mut s: Self) -> Option<IpNet> {
+        match s {
+            .V4 { subnets } => {
+                let cur: Ipv4Subnets = subnets
+                let res: Option<Ipv4Net> = cur.next()
+                s = .V4 { subnets: cur }
+                match res { .Some(n) => .Some(.V4 { net: n }), .None => .None }
+            },
+            .V6 { subnets } => {
+                let cur: Ipv6Subnets = subnets
+                let res: Option<Ipv6Net> = cur.next()
+                s = .V6 { subnets: cur }
+                match res { .Some(n) => .Some(.V6 { net: n }), .None => .None }
+            },
+        }
+    }
+}

@@ -1,0 +1,82 @@
+/// Error types for `ipnet_cidr` (`PrefixLenError`, `AddrParseKind`,
+/// `AddrParseError`, and `FormatError`).
+///
+/// All error values are `@derive(Copy, Eq, Show)` and allocate zero heap memory.
+namespace ipnet_cidr
+
+/// Returned when a CIDR prefix length is out of range (`> 32` for IPv4,
+/// `> 128` for IPv6), a subnet target prefix is smaller than the network's
+/// prefix length, or a netmask is non-contiguous.
+@derive(Copy, Eq, Show)
+pub struct PrefixLenError {}
+
+/// Construct a [[PrefixLenError]].
+@inline(always)
+pub fn PrefixLenError.new() -> PrefixLenError {
+    PrefixLenError {}
+}
+
+/// Human-readable description matching `ipnet::PrefixLenError`.
+@inline(always)
+pub fn PrefixLenError.to_str(_err: PrefixLenError) -> str {
+    "invalid IP prefix length"
+}
+
+/// Specific reason an IP address or CIDR string failed to parse.
+@derive(Copy, Eq, Show)
+pub enum AddrParseKind {
+    /// Input slice was empty.
+    Empty
+    /// Syntax did not match dotted-decimal IPv4, RFC 4291 IPv6, or `addr/prefix`.
+    InvalidSyntax
+    /// An IPv4 octet was missing, non-decimal, or exceeded `255`.
+    InvalidOctet
+    /// An IPv4 octet had a disallowed leading zero (e.g. `01.2.3.4`).
+    LeadingZero
+    /// An IPv6 hexadecimal group had 0 or `> 4` hex digits or an invalid character.
+    InvalidHextet
+    /// An IPv6 `::` compression marker appeared twice, was `:::`, or omitted 0 groups.
+    InvalidEllipsis
+    /// The CIDR prefix length after `/` was missing, malformed, or out of range.
+    InvalidPrefix
+    /// Strict CIDR parsing required a `/prefix` separator that was absent.
+    MissingPrefix
+    /// Unexpected bytes remained after a complete address or CIDR prefix.
+    TrailingData
+}
+
+/// Returned when parsing an IP address or CIDR network fails.
+@derive(Copy, Eq, Show)
+pub struct AddrParseError {
+    pub kind: AddrParseKind
+}
+
+/// Construct an [[AddrParseError]] with the given [[AddrParseKind]].
+@inline(always)
+pub fn AddrParseError.new(kind: AddrParseKind) -> AddrParseError {
+    AddrParseError { kind: kind }
+}
+
+/// Human-readable description matching `ipnet::AddrParseError`.
+@inline(always)
+pub fn AddrParseError.to_str(_err: AddrParseError) -> str {
+    "invalid IP address syntax"
+}
+
+/// Returned when a zero-allocation `format_into` destination slice is too small.
+@derive(Copy, Eq, Show)
+pub struct FormatError {
+    pub needed: u64
+    pub available: u64
+}
+
+/// Construct a [[FormatError]].
+@inline(always)
+pub fn FormatError.new(needed: u64, available: u64) -> FormatError {
+    FormatError { needed: needed, available: available }
+}
+
+/// Human-readable description of a buffer-too-small formatting failure.
+pub fn FormatError.to_str(err: FormatError) -> str {
+    "format buffer too small: needed ${err.needed} bytes, available ${err.available}"
+}

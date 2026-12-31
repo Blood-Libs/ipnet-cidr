@@ -1,0 +1,641 @@
+/// Route aggregation tests (upstream parity + cascade merges + edge issues #44/#71),
+/// `@budget(max_heap_allocs: 0)` zero-allocation proofs for every hot path,
+/// `std.Tape` property tests (round-trip, aggregation idempotence/coverage/minimality,
+/// subnet partition), and arbitrary-byte zero-trap fuzz tests.
+namespace ipnet_cidr
+
+// ---------------------------------------------------------------------------
+// Route Aggregation Unit Tests
+// ---------------------------------------------------------------------------
+
+test "aggregate_v4_upstream_and_cascade_merges" {
+    let empty: Vec<Ipv4Net> = []
+    assert aggregate_v4(empty.view_of()).len() == 0u64
+
+    // Duplicates, non-zero host bits, overlapping & adjacent merges
+    let nets: Vec<Ipv4Net> = [
+        Ipv4Net.parse("10.0.0.0/24")?,
+        Ipv4Net.parse("10.0.1.0/24")?,
+        Ipv4Net.parse("10.0.1.1/24")?,
+        Ipv4Net.parse("10.0.1.2/24")?,
+        Ipv4Net.parse("10.0.2.0/24")?,
+        Ipv4Net.parse("10.1.0.0/24")?,
+        Ipv4Net.parse("10.1.1.0/24")?,
+        Ipv4Net.parse("192.168.0.0/24")?,
+        Ipv4Net.parse("192.168.1.0/24")?,
+        Ipv4Net.parse("192.168.2.0/24")?,
+        Ipv4Net.parse("192.168.3.0/24")?,
+    ]
+    let agg: Vec<Ipv4Net> = Ipv4Net.aggregate(nets.view_of())
+    assert agg.len() == 4u64
+    assert agg[0u64] == Ipv4Net.parse("10.0.0.0/23")?
+    assert agg[1u64] == Ipv4Net.parse("10.0.2.0/24")?
+    assert agg[2u64] == Ipv4Net.parse("10.1.0.0/23")?
+    assert agg[3u64] == Ipv4Net.parse("192.168.0.0/22")?
+
+    // 4-level cascade: 16 shuffled /28s merge into one /24
+    let cascade: Vec<Ipv4Net> = []
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let perm: u32 = (i * 5u32 + 3u32) % 16u32
+        cascade.push(Ipv4Net.new(Ipv4Addr.new(172u8, 20u8, 4u8, (perm * 16u32).to_u8()), 28u8)?)
+        i += 1u32
+    }
+    let cas_agg: Vec<Ipv4Net> = aggregate_v4(cascade.view_of())
+    assert cas_agg.len() == 1u64
+    assert cas_agg[0u64] == Ipv4Net.parse("172.20.4.0/24")?
+}
+
+test "aggregate_v4_upstream_issues_44_and_71" {
+    // Issue #44
+    let a1: Vec<Ipv4Net> = aggregate_v4([Ipv4Net.parse("128.0.0.0/1")?])
+    assert a1.len() == 1u64 && a1[0u64] == Ipv4Net.parse("128.0.0.0/1")?
+
+    let a2: Vec<Ipv4Net> = aggregate_v4([Ipv4Net.parse("0.0.0.0/1")?, Ipv4Net.parse("128.0.0.0/1")?])
+    assert a2.len() == 1u64 && a2[0u64] == Ipv4Net.parse("0.0.0.0/0")?
+
+    // Issue #71 (u32::MAX - 1 and u32::MAX boundary)
+    let b1: Vec<Ipv4Net> = aggregate_v4([Ipv4Net.parse("255.255.255.254/32")?])
+    assert b1.len() == 1u64 && b1[0u64] == Ipv4Net.parse("255.255.255.254/32")?
+
+    let b2: Vec<Ipv4Net> = aggregate_v4([Ipv4Net.parse("255.255.255.255/32")?])
+    assert b2.len() == 1u64 && b2[0u64] == Ipv4Net.parse("255.255.255.255/32")?
+
+    let b3: Vec<Ipv4Net> = aggregate_v4([
+        Ipv4Net.parse("255.255.255.252/31")?,
+        Ipv4Net.parse("255.255.255.254/32")?,
+    ])
+    assert b3.len() == 2u64
+    assert b3[0u64] == Ipv4Net.parse("255.255.255.252/31")?
+    assert b3[1u64] == Ipv4Net.parse("255.255.255.254/32")?
+}
+
+test "aggregate_v6_upstream_cascade_and_issues_44_71" {
+    let empty: Vec<Ipv6Net> = []
+    assert aggregate_v6(empty.view_of()).len() == 0u64
+
+    let nets: Vec<Ipv6Net> = [
+        Ipv6Net.parse("fd00::/18")?,
+        Ipv6Net.parse("fd00:4000::/18")?,
+        Ipv6Net.parse("fd00:8000::/18")?,
+    ]
+    let agg: Vec<Ipv6Net> = Ipv6Net.aggregate(nets.view_of())
+    assert agg.len() == 2u64
+    assert agg[0u64] == Ipv6Net.parse("fd00::/17")?
+    assert agg[1u64] == Ipv6Net.parse("fd00:8000::/18")?
+
+    // Cascade across 64-bit boundary: 4 /66s -> 1 /64
+    let cross: Vec<Ipv6Net> = [
+        Ipv6Net.parse("2001:db8:0:1:c000::/66")?,
+        Ipv6Net.parse("2001:db8:0:1:4000::/66")?,
+        Ipv6Net.parse("2001:db8:0:1::/66")?,
+        Ipv6Net.parse("2001:db8:0:1:8000::/66")?,
+    ]
+    let cross_agg: Vec<Ipv6Net> = aggregate_v6(cross.view_of())
+    assert cross_agg.len() == 1u64 && cross_agg[0u64] == Ipv6Net.parse("2001:db8:0:1::/64")?
+
+    // Issue #44
+    let i44a: Vec<Ipv6Net> = aggregate_v6([Ipv6Net.parse("8000::/1")?])
+    assert i44a.len() == 1u64 && i44a[0u64] == Ipv6Net.parse("8000::/1")?
+    let i44b: Vec<Ipv6Net> = aggregate_v6([Ipv6Net.parse("::/1")?, Ipv6Net.parse("8000::/1")?])
+    assert i44b.len() == 1u64 && i44b[0u64] == Ipv6Net.parse("::/0")?
+
+    // Issue #71
+    let i71a: Vec<Ipv6Net> = aggregate_v6([Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128")?])
+    assert i71a.len() == 1u64 && i71a[0u64] == Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128")?
+    let i71b: Vec<Ipv6Net> = aggregate_v6([Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")?])
+    assert i71b.len() == 1u64 && i71b[0u64] == Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")?
+    let i71c: Vec<Ipv6Net> = aggregate_v6([
+        Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc/127")?,
+        Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128")?,
+    ])
+    assert i71c.len() == 2u64
+    assert i71c[0u64] == Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc/127")?
+    assert i71c[1u64] == Ipv6Net.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128")?
+}
+
+test "aggregate_mixed_ipnet_upstream_parity" {
+    let nets: Vec<IpNet> = [
+        IpNet.parse("fd00:2::/32")?,
+        IpNet.parse("10.0.0.0/24")?,
+        IpNet.parse("10.0.1.0/24")?,
+        IpNet.parse("10.0.1.1/24")?,
+        IpNet.parse("10.0.1.2/24")?,
+        IpNet.parse("10.0.2.0/24")?,
+        IpNet.parse("10.1.0.0/24")?,
+        IpNet.parse("10.1.1.0/24")?,
+        IpNet.parse("192.168.0.0/24")?,
+        IpNet.parse("192.168.1.0/24")?,
+        IpNet.parse("192.168.2.0/24")?,
+        IpNet.parse("192.168.3.0/24")?,
+        IpNet.parse("fd00::/32")?,
+        IpNet.parse("fd00:1::/32")?,
+    ]
+    let agg: Vec<IpNet> = IpNet.aggregate(nets.view_of())
+    assert agg.len() == 6u64
+    assert agg[0u64] == IpNet.parse("10.0.0.0/23")?
+    assert agg[1u64] == IpNet.parse("10.0.2.0/24")?
+    assert agg[2u64] == IpNet.parse("10.1.0.0/23")?
+    assert agg[3u64] == IpNet.parse("192.168.0.0/22")?
+    assert agg[4u64] == IpNet.parse("fd00::/31")?
+    assert agg[5u64] == IpNet.parse("fd00:2::/32")?
+}
+
+test "aggregate_edge_cases_contained_overlapping_and_single_family" {
+    let empty: Vec<IpNet> = []
+    assert aggregate(empty.view_of()).len() == 0u64
+
+    // Only V4 in mixed aggregate
+    let only4: Vec<IpNet> = [
+        IpNet.parse("10.0.0.0/8")?,
+        IpNet.parse("10.10.0.0/16")?,
+        IpNet.parse("10.10.10.5/32")?,
+        IpNet.parse("10.255.255.254/31")?,
+    ]
+    let a4: Vec<IpNet> = aggregate(only4.view_of())
+    assert a4.len() == 1u64 && a4[0u64] == IpNet.parse("10.0.0.0/8")?
+
+    // Only V6 in mixed aggregate with nested + adjacent
+    let only6: Vec<IpNet> = [
+        IpNet.parse("2001:db8:0:1::/64")?,
+        IpNet.parse("2001:db8::/48")?,
+        IpNet.parse("2001:db8:1::/48")?,
+        IpNet.parse("2001:db8:1:ffff::1/128")?,
+    ]
+    let a6: Vec<IpNet> = aggregate(only6.view_of())
+    assert a6.len() == 1u64 && a6[0u64] == IpNet.parse("2001:db8::/47")?
+}
+
+test "aggregate_v4_non_aligned_adjacent_splits_cleanly" {
+    // 10.0.1.0/24 + 10.0.2.0/24 are adjacent but NOT siblings (10.0.1.0 is odd /24)!
+    let nets: Vec<Ipv4Net> = [
+        Ipv4Net.parse("10.0.1.0/24")?,
+        Ipv4Net.parse("10.0.2.0/24")?,
+    ]
+    let agg: Vec<Ipv4Net> = aggregate_v4(nets.view_of())
+    assert agg.len() == 2u64
+    assert agg[0u64] == Ipv4Net.parse("10.0.1.0/24")?
+    assert agg[1u64] == Ipv4Net.parse("10.0.2.0/24")?
+
+    // Adding 10.0.0.0/24 and 10.0.3.0/24 merges all 4 into 10.0.0.0/22!
+    let nets4: Vec<Ipv4Net> = [
+        Ipv4Net.parse("10.0.1.0/24")?,
+        Ipv4Net.parse("10.0.2.0/24")?,
+        Ipv4Net.parse("10.0.3.0/24")?,
+        Ipv4Net.parse("10.0.0.0/24")?,
+    ]
+    let agg4: Vec<Ipv4Net> = aggregate_v4(nets4.view_of())
+    assert agg4.len() == 1u64 && agg4[0u64] == Ipv4Net.parse("10.0.0.0/22")?
+}
+
+test "aggregate_v6_non_aligned_adjacent_splits_cleanly" {
+    let nets: Vec<Ipv6Net> = [
+        Ipv6Net.parse("2001:db8:1::/48")?,
+        Ipv6Net.parse("2001:db8:2::/48")?,
+    ]
+    let agg: Vec<Ipv6Net> = aggregate_v6(nets.view_of())
+    assert agg.len() == 2u64
+    assert agg[0u64] == Ipv6Net.parse("2001:db8:1::/48")?
+    assert agg[1u64] == Ipv6Net.parse("2001:db8:2::/48")?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_ip_arith_and_masks(a4: Ipv4Addr, a6: Ipv6Addr) -> u64 fails { PrefixLenError } {
+    let p4: u8 = ipv4_mask_to_prefix(Ipv4Addr.new(255u8, 255u8, 255u8, 128u8))?
+    let p6: u8 = ipv6_mask_to_prefix(Ipv6Addr.from_u64_pair(0xFFFF_FFFF_FFFF_0000u64, 0u64))?
+    let b4: Ipv4Addr = a4.saturating_add(17u32).saturating_sub(3u32).bitand_u32(0xFFFF_FF00u32)
+    let b6: Ipv6Addr = a6.saturating_add_u64(42u64).saturating_sub_u64(7u64).bitnot()
+    b4.bits.to_u64() ^ b6.hi ^ b6.lo ^ p4.to_u64() ^ p6.to_u64()
+}
+
+test "zero_alloc_budget_ip_arith_and_mask_to_prefix" {
+    let v: u64 = za_ip_arith_and_masks(
+        Ipv4Addr.new(10u8, 20u8, 30u8, 40u8),
+        Ipv6Addr.from_u64_pair(0x2001_0db8_0000_0000u64, 1u64),
+    )?
+    assert v != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_unified_ipnet_iters(n4: IpNet, n6: IpNet) -> u64 fails { PrefixLenError } {
+    let count: u64 = 0u64
+    for _s in n4.subnets(26u8)? { count += 1u64 }
+    for _s in n6.subnets(66u8)? { count += 1u64 }
+    let r4: IpAddrRange = n4.hosts()
+    let k: u64 = 0u64
+    while k < 4u64 {
+        if r4.next() is .Some(_) { count += 1u64 }
+        if r4.next_back() is .Some(_) { count += 1u64 }
+        k += 1u64
+    }
+    let r6: IpAddrRange = n6.hosts()
+    if r6.next() is .Some(_) { count += 1u64 }
+    if r6.next_back() is .Some(_) { count += 1u64 }
+    count
+}
+
+test "zero_alloc_budget_unified_ipnet_subnets_and_hosts" {
+    let c: u64 = za_unified_ipnet_iters(
+        IpNet.parse("10.0.0.0/24")?,
+        IpNet.parse("fd00::/64")?,
+    )?
+    // 4 v4 subnets + 4 v6 subnets + 8 v4 hosts + 2 v6 hosts = 18
+    assert c == 18u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn za_parse_nets(v4: [u8], v6: [u8], mixed: [u8]) -> (Ipv4Net, Ipv6Net, IpNet) fails { AddrParseError } {
+    let n4: Ipv4Net = Ipv4Net.parse_bytes(v4)?
+    let n6: Ipv6Net = Ipv6Net.parse_bytes(v6)?
+    let nm: IpNet = IpNet.parse_bytes(mixed)?
+    (n4, n6, nm)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_with_netmask_and_queries(a4: Ipv4Addr, m4: Ipv4Addr, a6: Ipv6Addr, m6: Ipv6Addr) -> u64 fails { PrefixLenError } {
+    let n4: Ipv4Net = Ipv4Net.with_netmask(a4, m4)?
+    let n6: Ipv6Net = Ipv6Net.with_netmask(a6, m6)?
+    let s4: Ipv4Net = n4.supernet() ?? n4
+    let s6: Ipv6Net = n6.supernet() ?? n6
+    let ok1: bool = s4.contains_net(n4) && n4.contains_ip(n4.network()) && n4.contains_ip(n4.broadcast())
+    let ok2: bool = s6.contains_net(n6) && n6.contains_ip(n6.network()) && n6.contains_ip(n6.broadcast())
+    let mask_sum: u64 = n4.netmask().bits.to_u64() ^ n4.hostmask().bits.to_u64() ^ n6.netmask().hi ^ n6.hostmask().lo
+    if ok1 && ok2 { mask_sum | 1u64 } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_iter_subnets_and_hosts(n4: Ipv4Net, n6: Ipv6Net) -> u64 fails { PrefixLenError } {
+    let acc: u64 = 0u64
+    for sub in n4.subnets(n4.prefix_len + 3u8)? {
+        acc += sub.network().bits.to_u64() & 0xFFu64
+    }
+    for sub in n6.subnets(n6.prefix_len + 3u8)? {
+        acc += (sub.network().hi ^ sub.network().lo) & 0xFFu64
+    }
+    let c4: u64 = 0u64
+    for h in n4.hosts() {
+        acc += h.bits.to_u64() & 0xFFu64
+        c4 += 1u64
+        if c4 >= 16u64 { break }
+    }
+    let c6: u64 = 0u64
+    for h in n6.hosts() {
+        acc += h.lo & 0xFFu64
+        c6 += 1u64
+        if c6 >= 16u64 { break }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn za_format_into(n4: Ipv4Net, n6: Ipv6Net) -> (u64, u64) fails { FormatError } {
+    let b4: [u8; 24] = [0u8; 24]
+    let b6: [u8; 64] = [0u8; 64]
+    let l4: u64 = n4.format_into(mut b4, 0u64)?
+    let l6: u64 = n6.format_into(mut b6, 0u64)?
+    (l4, l6)
+}
+
+test "zero_alloc_budget_parse_bytes" {
+    let (n4, n6, nm) = za_parse_nets("192.168.10.5/24", "2001:db8:abcd::1/48", "::ffff:192.0.2.1/120")?
+    assert n4.prefix_len() == 24u8
+    assert n6.prefix_len() == 48u8
+    assert nm.prefix_len() == 120u8
+}
+
+test "zero_alloc_budget_netmask_and_queries" {
+    let res: u64 = za_with_netmask_and_queries(
+        Ipv4Addr.new(10u8, 20u8, 30u8, 40u8),
+        Ipv4Addr.new(255u8, 255u8, 240u8, 0u8),
+        Ipv6Addr.new(0x2001u16, 0x0db8u16, 0x1234u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+        Ipv6Addr.new(0xffffu16, 0xffffu16, 0xffffu16, 0u16, 0u16, 0u16, 0u16, 0u16),
+    )?
+    assert res != 0u64
+}
+
+test "zero_alloc_budget_subnets_and_hosts_iterators" {
+    let n4: Ipv4Net = Ipv4Net.parse("10.42.0.0/24")?
+    let n6: Ipv6Net = Ipv6Net.parse("2001:db8:42::/64")?
+    let sum: u64 = za_iter_subnets_and_hosts(n4, n6)?
+    assert sum > 0u64
+}
+
+test "zero_alloc_budget_format_into" {
+    let n4: Ipv4Net = Ipv4Net.parse("192.168.100.200/24")?
+    let n6: Ipv6Net = Ipv6Net.parse("2001:db8::1/64")?
+    let (l4, l6) = za_format_into(n4, n6)?
+    assert l4 == 18u64 && l6 == 14u64
+}
+
+// ---------------------------------------------------------------------------
+// `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+test "prop_ipv4net_roundtrip_and_algebraic_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let bits: u32 = t.pick_any().to_u32()
+        let prefix: u8 = t.uint_span(0u64, 32u64).to_u8()
+        let net: Ipv4Net = Ipv4Net.new(Ipv4Addr.from_u32(bits), prefix)?
+
+        // Algebraic mask & endpoint invariants
+        assert (net.netmask_u32() ^ net.hostmask_u32()) == 0xFFFF_FFFFu32
+        assert (net.netmask_u32() & net.hostmask_u32()) == 0u32
+        assert net.network() <= net.addr() && net.addr() <= net.broadcast()
+        assert net.contains_ip(net.network())
+        assert net.contains_ip(net.addr())
+        assert net.contains_ip(net.broadcast())
+        assert net.trunc().trunc() == net.trunc()
+        assert net.with_netmask_roundtrip_ok()
+
+        if net.supernet() is .Some(sup) {
+            assert sup.prefix_len() == prefix - 1u8
+            assert sup.contains_net(net)
+            assert sup.trunc() == sup
+        } else {
+            assert prefix == 0u8
+        }
+
+        // Format + strict re-parse round-trip
+        let buf: [u8; 24] = [0u8; 24]
+        let len: u64 = net.format_into(mut buf, 0u64)?
+        let parsed: Ipv4Net = Ipv4Net.parse_bytes(buf[0u64..len])?
+        assert parsed == net
+        i += 1u64
+    }
+}
+
+priv fn Ipv4Net.with_netmask_roundtrip_ok(net: Ipv4Net) -> bool {
+    let rebuilt: Result<Ipv4Net, PrefixLenError> = try Ipv4Net.with_netmask(net.addr, net.netmask())
+    match rebuilt {
+        .Ok(r) => r == net,
+        .Err(_) => false,
+    }
+}
+
+test "prop_ipv6net_roundtrip_and_algebraic_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi: u64 = t.pick_any()
+        let lo: u64 = t.pick_any()
+        let prefix: u8 = t.uint_span(0u64, 128u64).to_u8()
+        let net: Ipv6Net = Ipv6Net.new(Ipv6Addr.from_u64_pair(hi, lo), prefix)?
+
+        assert net.netmask().bitxor(net.hostmask()) == Ipv6Addr.max()
+        assert net.netmask().bitand(net.hostmask()) == Ipv6Addr.unspecified()
+        assert net.network() <= net.addr() && net.addr() <= net.broadcast()
+        assert net.contains_ip(net.network())
+        assert net.contains_ip(net.addr())
+        assert net.contains_ip(net.broadcast())
+        assert net.trunc().trunc() == net.trunc()
+        assert Ipv6Net.with_netmask(net.addr, net.netmask())? == net
+
+        if net.supernet() is .Some(sup) {
+            assert sup.prefix_len() == prefix - 1u8
+            assert sup.contains_net(net)
+            assert sup.trunc() == sup
+        } else {
+            assert prefix == 0u8
+        }
+
+        let buf: [u8; 64] = [0u8; 64]
+        let len: u64 = net.format_into(mut buf, 0u64)?
+        let parsed: Ipv6Net = Ipv6Net.parse_bytes(buf[0u64..len])?
+        assert parsed == net
+        i += 1u64
+    }
+}
+
+priv fn covered_by_v4(nets: [Ipv4Net], ip: Ipv4Addr) -> bool {
+    let i: u64 = 0u64
+    while i < nets.len() {
+        if nets[i].contains_ip(ip) { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "prop_aggregate_v4_idempotent_disjoint_minimal_and_exact_coverage" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.uint_span(0u64, 24u64)
+    let base_hi: u32 = (t.pick(256u64).to_u32() << 24u32) | (t.pick(256u64).to_u32() << 16u32)
+    let nets: Vec<Ipv4Net> = Vec.with_capacity<Ipv4Net>(count)
+    let i: u64 = 0u64
+    while i < count {
+        // Cluster prefixes inside a shared /16 so merges, overlaps & cascades trigger frequently
+        let low16: u32 = t.uint_span(0u64, 65535u64).to_u32()
+        let prefix: u8 = t.uint_span(16u64, 32u64).to_u8()
+        nets.push(Ipv4Net.new(Ipv4Addr.from_u32(base_hi | low16), prefix)?)
+        i += 1u64
+    }
+
+    let agg: Vec<Ipv4Net> = aggregate_v4(nets.view_of())
+    // 1. Idempotence
+    let agg2: Vec<Ipv4Net> = aggregate_v4(agg.view_of())
+    assert agg == agg2
+
+    // 2. Strictly sorted, disjoint, truncated, and minimal (no adjacent mergeable siblings)
+    let j: u64 = 0u64
+    while j < agg.len() {
+        assert agg[j].trunc() == agg[j]
+        if j + 1u64 < agg.len() {
+            let cur: Ipv4Net = agg[j]
+            let nxt: Ipv4Net = agg[j + 1u64]
+            assert cur.broadcast() < nxt.network()
+            assert !cur.is_sibling(nxt)
+        }
+        j += 1u64
+    }
+
+    // 3. Exact coverage: every input net is contained in some output net,
+    //    and boundary IPs (network-1, network, broadcast, broadcast+1) agree 100%
+    let k: u64 = 0u64
+    while k < nets.len() {
+        let orig: Ipv4Net = nets[k]
+        let found: bool = false
+        let m: u64 = 0u64
+        while m < agg.len() {
+            if agg[m].contains_net(orig) {
+                found = true
+                break
+            }
+            m += 1u64
+        }
+        assert found
+
+        let probes: [Ipv4Addr; 4] = [
+            orig.network().saturating_sub(1u32),
+            orig.network(),
+            orig.broadcast(),
+            orig.broadcast().saturating_add(1u32),
+        ]
+        let p: u64 = 0u64
+        while p < 4u64 {
+            assert covered_by_v4(nets.view_of(), probes[p]) == covered_by_v4(agg.view_of(), probes[p])
+            p += 1u64
+        }
+        k += 1u64
+    }
+}
+
+priv fn covered_by_v6(nets: [Ipv6Net], ip: Ipv6Addr) -> bool {
+    let i: u64 = 0u64
+    while i < nets.len() {
+        if nets[i].contains_ip(ip) { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "prop_aggregate_v6_idempotent_disjoint_minimal_and_exact_coverage" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.uint_span(0u64, 20u64)
+    let base_hi: u64 = 0x2001_0db8_0000_0000u64 | t.uint_span(0u64, 3u64)
+    let nets: Vec<Ipv6Net> = Vec.with_capacity<Ipv6Net>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let lo_bucket: u64 = t.uint_span(0u64, 65535u64) << 48u64
+        let prefix: u8 = t.uint_span(62u64, 80u64).to_u8()
+        nets.push(Ipv6Net.new(Ipv6Addr.from_u64_pair(base_hi, lo_bucket), prefix)?)
+        i += 1u64
+    }
+
+    let agg: Vec<Ipv6Net> = aggregate_v6(nets.view_of())
+    assert aggregate_v6(agg.view_of()) == agg
+
+    let j: u64 = 0u64
+    while j < agg.len() {
+        assert agg[j].trunc() == agg[j]
+        if j + 1u64 < agg.len() {
+            assert agg[j].broadcast() < agg[j + 1u64].network()
+            assert !agg[j].is_sibling(agg[j + 1u64])
+        }
+        j += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < nets.len() {
+        let orig: Ipv6Net = nets[k]
+        let found: bool = false
+        let m: u64 = 0u64
+        while m < agg.len() {
+            if agg[m].contains_net(orig) {
+                found = true
+                break
+            }
+            m += 1u64
+        }
+        assert found
+
+        let probes: [Ipv6Addr; 4] = [
+            orig.network().saturating_sub_u64(1u64),
+            orig.network(),
+            orig.broadcast(),
+            orig.broadcast().saturating_add_u64(1u64),
+        ]
+        let p: u64 = 0u64
+        while p < 4u64 {
+            assert covered_by_v6(nets.view_of(), probes[p]) == covered_by_v6(agg.view_of(), probes[p])
+            p += 1u64
+        }
+        k += 1u64
+    }
+}
+
+test "prop_subnets_partition_reaggregates_to_parent" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // IPv4 partition check
+    let bits4: u32 = t.pick_any().to_u32()
+    let p4: u8 = t.uint_span(0u64, 28u64).to_u8()
+    let delta4: u8 = t.uint_span(0u64, 4u64).to_u8()
+    let net4: Ipv4Net = Ipv4Net.new(Ipv4Addr.from_u32(bits4), p4)?
+    let subs4: Vec<Ipv4Net> = []
+    for s in net4.subnets(p4 + delta4)? {
+        assert s.prefix_len() == p4 + delta4
+        subs4.push(s)
+    }
+    assert subs4.len() == (1u64 << delta4.to_u64())
+    let agg4: Vec<Ipv4Net> = aggregate_v4(subs4.view_of())
+    assert agg4.len() == 1u64 && agg4[0u64] == net4.trunc()
+
+    // IPv6 partition check
+    let hi6: u64 = t.pick_any()
+    let lo6: u64 = t.pick_any()
+    let p6: u8 = t.uint_span(0u64, 124u64).to_u8()
+    let delta6: u8 = t.uint_span(0u64, 4u64).to_u8()
+    let net6: Ipv6Net = Ipv6Net.new(Ipv6Addr.from_u64_pair(hi6, lo6), p6)?
+    let subs6: Vec<Ipv6Net> = []
+    for s in net6.subnets(p6 + delta6)? {
+        assert s.prefix_len() == p6 + delta6
+        subs6.push(s)
+    }
+    assert subs6.len() == (1u64 << delta6.to_u64())
+    let agg6: Vec<Ipv6Net> = aggregate_v6(subs6.view_of())
+    assert agg6.len() == 1u64 && agg6[0u64] == net6.trunc()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Trap Arbitrary-Byte Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_parsers_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 24] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x61u8, 0x66u8, 0x41u8, 0x46u8, 0x2Eu8, 0x3Au8,
+        0x2Fu8, 0x2Bu8, 0x2Du8, 0x20u8, 0x00u8, 0xFFu8, 0x67u8, 0x25u8,
+    ]
+    let trial: u64 = 0u64
+    while trial < 64u64 {
+        let len: u64 = t.uint_span(0u64, 52u64)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+        let k: u64 = 0u64
+        while k < len {
+            let b: u8 = if t.bool() {
+                alphabet[t.pick(24u64)]
+            } else {
+                t.uint_span(0u64, 255u64).to_u8()
+            }
+            raw.push(b)
+            k += 1u64
+        }
+        let s: [u8] = raw.view_of()
+        let buf: [u8; 64] = [0u8; 64]
+
+        if (try Ipv4Addr.parse_bytes(s)) is .Ok(v4) {
+            let n: u64 = v4.format_into(mut buf, 0u64)?
+            assert Ipv4Addr.parse_bytes(buf[0u64..n])? == v4
+        }
+        if (try Ipv6Addr.parse_bytes(s)) is .Ok(v6) {
+            let n: u64 = v6.format_into(mut buf, 0u64)?
+            assert Ipv6Addr.parse_bytes(buf[0u64..n])? == v6
+        }
+        if (try IpAddr.parse_bytes(s)) is .Ok(ip) {
+            let n: u64 = ip.format_into(mut buf, 0u64)?
+            assert IpAddr.parse_bytes(buf[0u64..n])? == ip
+        }
+        if (try Ipv4Net.parse_bytes(s)) is .Ok(n4) {
+            let n: u64 = n4.format_into(mut buf, 0u64)?
+            assert Ipv4Net.parse_bytes(buf[0u64..n])? == n4
+        }
+        if (try Ipv6Net.parse_bytes(s)) is .Ok(n6) {
+            let n: u64 = n6.format_into(mut buf, 0u64)?
+            assert Ipv6Net.parse_bytes(buf[0u64..n])? == n6
+        }
+        if (try IpNet.parse_bytes(s)) is .Ok(nm) {
+            let n: u64 = nm.format_into(mut buf, 0u64)?
+            assert IpNet.parse_bytes(buf[0u64..n])? == nm
+        }
+        let _ = try parse_ipv4_net_bytes_default(s, 0u64, len)
+        let _ = try parse_ipv6_net_bytes_default(s, 0u64, len)
+        let _ = try parse_ip_net_bytes_default(s, 0u64, len)
+        trial += 1u64
+    }
+    assert trial == 64u64
+}

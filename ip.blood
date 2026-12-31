@@ -1,0 +1,1303 @@
+/// Zero-allocation `Ipv4Addr`, `Ipv6Addr`, and `IpAddr` types, strict parsers,
+/// RFC 5952 canonical formatters, saturating/bitwise arithmetic (matching
+/// `ipnet::IpAdd`, `IpSub`, `IpBitAnd`, `IpBitOr`), contiguous netmask
+/// conversion (`ipv4_mask_to_prefix`, `ipv6_mask_to_prefix`,
+/// `ip_mask_to_prefix`), and RFC 6890 special-purpose predicates.
+///
+/// Representation choices for Blood `v0.0.26`:
+/// - `Ipv4Addr` stores a single big-endian `bits: u32` (4 bytes, 1 register).
+/// - `Ipv6Addr` stores two big-endian 64-bit halves `hi: u64, lo: u64`
+///   (16 bytes, 8-byte aligned, 2 registers — Blood has no primitive `u128`).
+namespace ipnet_cidr
+
+priv const ALL32: u32 = 0xFFFF_FFFFu32
+priv const ALL64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x0100_0000_01b3u64
+}
+
+// ---------------------------------------------------------------------------
+// Ipv4Addr (4 bytes)
+// ---------------------------------------------------------------------------
+
+/// An IPv4 address stored as a big-endian 32-bit integer (`(a<<24)|(b<<16)|(c<<8)|d`).
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub bits: u32
+}
+
+impl std.Ord for Ipv4Addr {
+    @inline(always)
+    fn cmp(a: Self, b: Self) -> Ordering {
+        a.bits.cmp(b.bits)
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Ipv4Addr {
+    @inline(always)
+    fn hash(v: Self) -> u64 {
+        hash_mix(0xcbf2_9ce4_8422_2325u64, v.bits.to_u64())
+    }
+}
+
+/// Construct an [[Ipv4Addr]] from four octets (`a.b.c.d`).
+@inline(always)
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    let bits: u32 = (a.to_u32() << 24u32)
+        | (b.to_u32() << 16u32)
+        | (c.to_u32() << 8u32)
+        | d.to_u32()
+    Ipv4Addr { bits: bits }
+}
+
+/// Construct an [[Ipv4Addr]] from a big-endian `u32`.
+@inline(always)
+pub fn Ipv4Addr.from_u32(bits: u32) -> Ipv4Addr {
+    Ipv4Addr { bits: bits }
+}
+
+/// Construct an [[Ipv4Addr]] from four network-order octets.
+@inline(always)
+pub fn Ipv4Addr.from_octets(octs: [u8; 4]) -> Ipv4Addr {
+    Ipv4Addr.new(octs[0u64], octs[1u64], octs[2u64], octs[3u64])
+}
+
+/// The unspecified IPv4 address (`0.0.0.0`).
+@inline(always)
+pub fn Ipv4Addr.unspecified() -> Ipv4Addr {
+    Ipv4Addr { bits: 0u32 }
+}
+
+/// The IPv4 loopback address (`127.0.0.1`).
+@inline(always)
+pub fn Ipv4Addr.localhost() -> Ipv4Addr {
+    Ipv4Addr { bits: 0x7F00_0001u32 }
+}
+
+/// The limited IPv4 broadcast address (`255.255.255.255`).
+@inline(always)
+pub fn Ipv4Addr.broadcast() -> Ipv4Addr {
+    Ipv4Addr { bits: ALL32 }
+}
+
+/// Return the big-endian `u32` representation of `ip`.
+@inline(always)
+pub fn Ipv4Addr.to_u32(ip: Ipv4Addr) -> u32 {
+    ip.bits
+}
+
+/// Return the first (most-significant) octet of `ip`.
+@inline(always)
+pub fn Ipv4Addr.a(ip: Ipv4Addr) -> u8 {
+    ((ip.bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Return the second octet of `ip`.
+@inline(always)
+pub fn Ipv4Addr.b(ip: Ipv4Addr) -> u8 {
+    ((ip.bits >> 16u32) & 0xFFu32).to_u8()
+}
+
+/// Return the third octet of `ip`.
+@inline(always)
+pub fn Ipv4Addr.c(ip: Ipv4Addr) -> u8 {
+    ((ip.bits >> 8u32) & 0xFFu32).to_u8()
+}
+
+/// Return the fourth (least-significant) octet of `ip`.
+@inline(always)
+pub fn Ipv4Addr.d(ip: Ipv4Addr) -> u8 {
+    (ip.bits & 0xFFu32).to_u8()
+}
+
+/// Return the four octets of `ip` in network byte order.
+@inline(always)
+pub fn Ipv4Addr.octets(ip: Ipv4Addr) -> [u8; 4] {
+    [ip.a(), ip.b(), ip.c(), ip.d()]
+}
+
+/// Compare two IPv4 addresses in exact big-endian lexicographic order.
+@inline(always)
+pub fn Ipv4Addr.cmp(a: Ipv4Addr, b: Ipv4Addr) -> Ordering {
+    a.bits.cmp(b.bits)
+}
+
+/// Saturating addition of a `u32` offset (clamps at `255.255.255.255`).
+@inline(always)
+pub fn Ipv4Addr.saturating_add(ip: Ipv4Addr, rhs: u32) -> Ipv4Addr {
+    let rem: u32 = ALL32 - ip.bits
+    if rhs >= rem {
+        Ipv4Addr { bits: ALL32 }
+    } else {
+        Ipv4Addr { bits: ip.bits + rhs }
+    }
+}
+
+/// Saturating subtraction of a `u32` offset (clamps at `0.0.0.0`).
+@inline(always)
+pub fn Ipv4Addr.saturating_sub(ip: Ipv4Addr, rhs: u32) -> Ipv4Addr {
+    if rhs >= ip.bits {
+        Ipv4Addr { bits: 0u32 }
+    } else {
+        Ipv4Addr { bits: ip.bits - rhs }
+    }
+}
+
+/// Saturating distance `ip - other` as `u32` (clamps at `0` when `ip <= other`).
+@inline(always)
+pub fn Ipv4Addr.saturating_sub_addr(ip: Ipv4Addr, other: Ipv4Addr) -> u32 {
+    if other.bits >= ip.bits {
+        0u32
+    } else {
+        ip.bits - other.bits
+    }
+}
+
+/// Bitwise AND of two IPv4 addresses.
+@inline(always)
+pub fn Ipv4Addr.bitand(ip: Ipv4Addr, rhs: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits & rhs.bits }
+}
+
+/// Bitwise AND of an IPv4 address with a raw `u32` mask.
+@inline(always)
+pub fn Ipv4Addr.bitand_u32(ip: Ipv4Addr, mask: u32) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits & mask }
+}
+
+/// Bitwise OR of two IPv4 addresses.
+@inline(always)
+pub fn Ipv4Addr.bitor(ip: Ipv4Addr, rhs: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits | rhs.bits }
+}
+
+/// Bitwise OR of an IPv4 address with a raw `u32` mask.
+@inline(always)
+pub fn Ipv4Addr.bitor_u32(ip: Ipv4Addr, mask: u32) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits | mask }
+}
+
+/// Bitwise XOR of two IPv4 addresses.
+@inline(always)
+pub fn Ipv4Addr.bitxor(ip: Ipv4Addr, rhs: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits ^ rhs.bits }
+}
+
+/// Bitwise NOT (ones' complement) of an IPv4 address.
+@inline(always)
+pub fn Ipv4Addr.bitnot(ip: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr { bits: ip.bits ^ ALL32 }
+}
+
+/// Count of leading zero bits (`0..=32`).
+@inline(always)
+pub fn Ipv4Addr.leading_zeros(ip: Ipv4Addr) -> u32 {
+    ip.bits.leading_zeros()
+}
+
+/// Count of leading one bits (`0..=32`).
+@inline(always)
+pub fn Ipv4Addr.leading_ones(ip: Ipv4Addr) -> u32 {
+    (ip.bits ^ ALL32).leading_zeros()
+}
+
+/// Count of trailing zero bits (`0..=32`).
+@inline(always)
+pub fn Ipv4Addr.trailing_zeros(ip: Ipv4Addr) -> u32 {
+    ip.bits.trailing_zeros()
+}
+
+/// Count of trailing one bits (`0..=32`).
+@inline(always)
+pub fn Ipv4Addr.trailing_ones(ip: Ipv4Addr) -> u32 {
+    (ip.bits ^ ALL32).trailing_zeros()
+}
+
+/// Convert a contiguous IPv4 netmask into a CIDR prefix length `0..=32`.
+/// Fails with [[PrefixLenError]] if the mask has non-contiguous bits (e.g. `255.0.255.0`).
+@inline
+pub fn ipv4_mask_to_prefix(mask: Ipv4Addr) -> u8 fails { PrefixLenError } {
+    let prefix: u32 = mask.leading_ones()
+    if prefix == 32u32 {
+        return 32u8
+    }
+    if (mask.bits << prefix) == 0u32 {
+        prefix.to_u8()
+    } else {
+        fail PrefixLenError {}
+    }
+}
+
+/// Convert `mask` into a CIDR prefix length `0..=32`, failing on non-contiguous masks.
+@inline(always)
+pub fn Ipv4Addr.mask_to_prefix(mask: Ipv4Addr) -> u8 fails { PrefixLenError } {
+    ipv4_mask_to_prefix(mask)?
+}
+
+/// Return `true` iff `mask` is a valid contiguous IPv4 network mask.
+@inline
+pub fn Ipv4Addr.is_valid_netmask(mask: Ipv4Addr) -> bool {
+    let prefix: u32 = mask.leading_ones()
+    prefix == 32u32 || (mask.bits << prefix) == 0u32
+}
+
+// --- IPv4 RFC 6890 / standard predicates ---
+
+/// Return `true` if `ip` is `0.0.0.0` (RFC 1122).
+@inline(always)
+pub fn Ipv4Addr.is_unspecified(ip: Ipv4Addr) -> bool {
+    ip.bits == 0u32
+}
+
+/// Return `true` if `ip` is in `127.0.0.0/8` (RFC 1122).
+@inline(always)
+pub fn Ipv4Addr.is_loopback(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFF00_0000u32) == 0x7F00_0000u32
+}
+
+/// Return `true` if `ip` is RFC 1918 private (`10/8`, `172.16/12`, or `192.168/16`).
+@inline(always)
+pub fn Ipv4Addr.is_private(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFF00_0000u32) == 0x0A00_0000u32
+        || (ip.bits & 0xFFF0_0000u32) == 0xAC10_0000u32
+        || (ip.bits & 0xFFFF_0000u32) == 0xC0A8_0000u32
+}
+
+/// Return `true` if `ip` is link-local `169.254.0.0/16` (RFC 3927).
+@inline(always)
+pub fn Ipv4Addr.is_link_local(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFFFF_0000u32) == 0xA9FE_0000u32
+}
+
+/// Return `true` if `ip` is multicast `224.0.0.0/4` (RFC 5771).
+@inline(always)
+pub fn Ipv4Addr.is_multicast(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xF000_0000u32) == 0xE000_0000u32
+}
+
+/// Return `true` if `ip` is `255.255.255.255` (RFC 919).
+@inline(always)
+pub fn Ipv4Addr.is_broadcast(ip: Ipv4Addr) -> bool {
+    ip.bits == ALL32
+}
+
+/// Return `true` if `ip` is in RFC 5737 documentation ranges (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`).
+@inline(always)
+pub fn Ipv4Addr.is_documentation(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFFFF_FF00u32) == 0xC000_0200u32
+        || (ip.bits & 0xFFFF_FF00u32) == 0xC633_6400u32
+        || (ip.bits & 0xFFFF_FF00u32) == 0xCB00_7100u32
+}
+
+/// Return `true` if `ip` is in Shared Address Space / CGNAT `100.64.0.0/10` (RFC 6598).
+@inline(always)
+pub fn Ipv4Addr.is_cgnat(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFFC0_0000u32) == 0x6440_0000u32
+}
+
+/// Return `true` if `ip` is in RFC 2544 benchmarking space `198.18.0.0/15`.
+@inline(always)
+pub fn Ipv4Addr.is_benchmarking(ip: Ipv4Addr) -> bool {
+    (ip.bits & 0xFFFE_0000u32) == 0xC612_0000u32
+}
+
+/// Return `true` if `ip` is globally routable per RFC 6890.
+@inline
+pub fn Ipv4Addr.is_global(ip: Ipv4Addr) -> bool {
+    let b: u32 = ip.bits
+    !((b & 0xFF00_0000u32) == 0x0000_0000u32
+        || ip.is_private()
+        || ip.is_cgnat()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || (b & 0xFFFF_FF00u32) == 0xC000_0000u32
+        || ip.is_documentation()
+        || ip.is_benchmarking()
+        || (b & 0xF000_0000u32) == 0xF000_0000u32
+        || ip.is_multicast())
+}
+
+// ---------------------------------------------------------------------------
+// Ipv6Addr (16 bytes: hi, lo)
+// ---------------------------------------------------------------------------
+
+/// An IPv6 address stored as two big-endian 64-bit halves (`hi` = bits 127..64,
+/// `lo` = bits 63..0; total 16 bytes, 8-byte aligned).
+@derive(Copy, Eq, Show)
+pub struct Ipv6Addr {
+    pub hi: u64
+    pub lo: u64
+}
+
+impl std.Ord for Ipv6Addr {
+    @inline(always)
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.hi < b.hi {
+            Ordering.Less
+        } else if a.hi > b.hi {
+            Ordering.Greater
+        } else {
+            a.lo.cmp(b.lo)
+        }
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for Ipv6Addr {
+    @inline(always)
+    fn hash(v: Self) -> u64 {
+        let h: u64 = hash_mix(0xcbf2_9ce4_8422_2325u64, v.hi)
+        hash_mix(h, v.lo)
+    }
+}
+
+/// Construct an [[Ipv6Addr]] from eight 16-bit segments (`a:b:c:d:e:f:g:h`).
+@inline(always)
+pub fn Ipv6Addr.new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+    let hi: u64 = (a.to_u64() << 48u64)
+        | (b.to_u64() << 32u64)
+        | (c.to_u64() << 16u64)
+        | d.to_u64()
+    let lo: u64 = (e.to_u64() << 48u64)
+        | (f.to_u64() << 32u64)
+        | (g.to_u64() << 16u64)
+        | h.to_u64()
+    Ipv6Addr { hi: hi, lo: lo }
+}
+
+/// Construct an [[Ipv6Addr]] from big-endian `(hi, lo)` 64-bit halves.
+@inline(always)
+pub fn Ipv6Addr.from_u64_pair(hi: u64, lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi: hi, lo: lo }
+}
+
+/// Construct an [[Ipv6Addr]] from eight 16-bit segments.
+@inline(always)
+pub fn Ipv6Addr.from_segments(s: [u16; 8]) -> Ipv6Addr {
+    Ipv6Addr.new(s[0u64], s[1u64], s[2u64], s[3u64], s[4u64], s[5u64], s[6u64], s[7u64])
+}
+
+/// Construct an [[Ipv6Addr]] from 16 octets in network byte order.
+@inline
+pub fn Ipv6Addr.from_octets(octets: [u8; 16]) -> Ipv6Addr {
+    let hi: u64 = (octets[0u64].to_u64() << 56u64)
+        | (octets[1u64].to_u64() << 48u64)
+        | (octets[2u64].to_u64() << 40u64)
+        | (octets[3u64].to_u64() << 32u64)
+        | (octets[4u64].to_u64() << 24u64)
+        | (octets[5u64].to_u64() << 16u64)
+        | (octets[6u64].to_u64() << 8u64)
+        | octets[7u64].to_u64()
+    let lo: u64 = (octets[8u64].to_u64() << 56u64)
+        | (octets[9u64].to_u64() << 48u64)
+        | (octets[10u64].to_u64() << 40u64)
+        | (octets[11u64].to_u64() << 32u64)
+        | (octets[12u64].to_u64() << 24u64)
+        | (octets[13u64].to_u64() << 16u64)
+        | (octets[14u64].to_u64() << 8u64)
+        | octets[15u64].to_u64()
+    Ipv6Addr { hi: hi, lo: lo }
+}
+
+/// The unspecified IPv6 address (`::`).
+@inline(always)
+pub fn Ipv6Addr.unspecified() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 0u64 }
+}
+
+/// The IPv6 loopback address (`::1`).
+@inline(always)
+pub fn Ipv6Addr.localhost() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 1u64 }
+}
+
+/// The maximum all-ones IPv6 address (`ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`).
+@inline(always)
+pub fn Ipv6Addr.max() -> Ipv6Addr {
+    Ipv6Addr { hi: ALL64, lo: ALL64 }
+}
+
+/// Return the eight 16-bit segments of `ip`.
+@inline
+pub fn Ipv6Addr.segments(ip: Ipv6Addr) -> [u16; 8] {
+    [
+        ((ip.hi >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.hi & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.lo & 0xFFFFu64).to_u16(),
+    ]
+}
+
+/// Return the 16 raw octets of `ip` in network byte order.
+@inline
+pub fn Ipv6Addr.octets(ip: Ipv6Addr) -> [u8; 16] {
+    [
+        ((ip.hi >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 8u64) & 0xFFu64).to_u8(),
+        (ip.hi & 0xFFu64).to_u8(),
+        ((ip.lo >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 8u64) & 0xFFu64).to_u8(),
+        (ip.lo & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Compare two IPv6 addresses in exact 128-bit big-endian lexicographic order.
+@inline(always)
+pub fn Ipv6Addr.cmp(a: Ipv6Addr, b: Ipv6Addr) -> Ordering {
+    if a.hi < b.hi {
+        Ordering.Less
+    } else if a.hi > b.hi {
+        Ordering.Greater
+    } else {
+        a.lo.cmp(b.lo)
+    }
+}
+
+/// Saturating addition of a 128-bit unsigned offset `(add_hi, add_lo)` (clamps at `Ipv6Addr.max()`).
+@inline
+pub fn Ipv6Addr.saturating_add(ip: Ipv6Addr, add_hi: u64, add_lo: u64) -> Ipv6Addr {
+    let (lo, c1) = std.u64.carrying_add(ip.lo, add_lo, false)
+    let (hi, c2) = std.u64.carrying_add(ip.hi, add_hi, c1)
+    if c2 {
+        Ipv6Addr.max()
+    } else {
+        Ipv6Addr { hi: hi, lo: lo }
+    }
+}
+
+/// Saturating addition of a `u64` offset (clamps at `Ipv6Addr.max()`).
+@inline(always)
+pub fn Ipv6Addr.saturating_add_u64(ip: Ipv6Addr, rhs: u64) -> Ipv6Addr {
+    ip.saturating_add(0u64, rhs)
+}
+
+/// Saturating subtraction of a 128-bit unsigned offset `(sub_hi, sub_lo)` (clamps at `::`).
+@inline
+pub fn Ipv6Addr.saturating_sub(ip: Ipv6Addr, sub_hi: u64, sub_lo: u64) -> Ipv6Addr {
+    let (lo, b1) = std.u64.borrowing_sub(ip.lo, sub_lo, false)
+    let (hi, b2) = std.u64.borrowing_sub(ip.hi, sub_hi, b1)
+    if b2 {
+        Ipv6Addr.unspecified()
+    } else {
+        Ipv6Addr { hi: hi, lo: lo }
+    }
+}
+
+/// Saturating subtraction of a `u64` offset (clamps at `::`).
+@inline(always)
+pub fn Ipv6Addr.saturating_sub_u64(ip: Ipv6Addr, rhs: u64) -> Ipv6Addr {
+    ip.saturating_sub(0u64, rhs)
+}
+
+/// Saturating 128-bit difference `ip - other` returned as `(hi, lo)` (clamps at `(0, 0)`).
+@inline
+pub fn Ipv6Addr.saturating_sub_addr(ip: Ipv6Addr, other: Ipv6Addr) -> (u64, u64) {
+    let (lo, b1) = std.u64.borrowing_sub(ip.lo, other.lo, false)
+    let (hi, b2) = std.u64.borrowing_sub(ip.hi, other.hi, b1)
+    if b2 {
+        (0u64, 0u64)
+    } else {
+        (hi, lo)
+    }
+}
+
+/// Bitwise AND of two IPv6 addresses.
+@inline(always)
+pub fn Ipv6Addr.bitand(ip: Ipv6Addr, rhs: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi & rhs.hi, lo: ip.lo & rhs.lo }
+}
+
+/// Bitwise AND of an IPv6 address with a raw `(hi, lo)` mask.
+@inline(always)
+pub fn Ipv6Addr.bitand_u64_pair(ip: Ipv6Addr, mask_hi: u64, mask_lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi & mask_hi, lo: ip.lo & mask_lo }
+}
+
+/// Bitwise OR of two IPv6 addresses.
+@inline(always)
+pub fn Ipv6Addr.bitor(ip: Ipv6Addr, rhs: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi | rhs.hi, lo: ip.lo | rhs.lo }
+}
+
+/// Bitwise OR of an IPv6 address with a raw `(hi, lo)` mask.
+@inline(always)
+pub fn Ipv6Addr.bitor_u64_pair(ip: Ipv6Addr, mask_hi: u64, mask_lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi | mask_hi, lo: ip.lo | mask_lo }
+}
+
+/// Bitwise XOR of two IPv6 addresses.
+@inline(always)
+pub fn Ipv6Addr.bitxor(ip: Ipv6Addr, rhs: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi ^ rhs.hi, lo: ip.lo ^ rhs.lo }
+}
+
+/// Bitwise NOT (ones' complement) of an IPv6 address.
+@inline(always)
+pub fn Ipv6Addr.bitnot(ip: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr { hi: ip.hi ^ ALL64, lo: ip.lo ^ ALL64 }
+}
+
+/// Count of leading zero bits (`0..=128`).
+@inline(always)
+pub fn Ipv6Addr.leading_zeros(ip: Ipv6Addr) -> u32 {
+    if ip.hi == 0u64 {
+        64u32 + ip.lo.leading_zeros().to_u32()
+    } else {
+        ip.hi.leading_zeros().to_u32()
+    }
+}
+
+/// Count of leading one bits (`0..=128`).
+@inline(always)
+pub fn Ipv6Addr.leading_ones(ip: Ipv6Addr) -> u32 {
+    ip.bitnot().leading_zeros()
+}
+
+/// Count of trailing zero bits (`0..=128`).
+@inline(always)
+pub fn Ipv6Addr.trailing_zeros(ip: Ipv6Addr) -> u32 {
+    if ip.lo == 0u64 {
+        64u32 + ip.hi.trailing_zeros().to_u32()
+    } else {
+        ip.lo.trailing_zeros().to_u32()
+    }
+}
+
+/// Count of trailing one bits (`0..=128`).
+@inline(always)
+pub fn Ipv6Addr.trailing_ones(ip: Ipv6Addr) -> u32 {
+    ip.bitnot().trailing_zeros()
+}
+
+/// Convert a contiguous IPv6 netmask into a CIDR prefix length `0..=128`.
+/// Fails with [[PrefixLenError]] if the mask has non-contiguous bits.
+@inline
+pub fn ipv6_mask_to_prefix(mask: Ipv6Addr) -> u8 fails { PrefixLenError } {
+    let prefix: u32 = mask.leading_ones()
+    if prefix == 0u32 {
+        if mask.hi == 0u64 && mask.lo == 0u64 {
+            return 0u8
+        }
+        fail PrefixLenError {}
+    }
+    if prefix < 64u32 {
+        if (mask.hi << prefix.to_u64()) == 0u64 && mask.lo == 0u64 {
+            return prefix.to_u8()
+        }
+        fail PrefixLenError {}
+    }
+    if prefix == 64u32 {
+        if mask.lo == 0u64 {
+            return 64u8
+        }
+        fail PrefixLenError {}
+    }
+    if prefix < 128u32 {
+        if (mask.lo << (prefix - 64u32).to_u64()) == 0u64 {
+            return prefix.to_u8()
+        }
+        fail PrefixLenError {}
+    }
+    128u8
+}
+
+/// Convert `mask` into a CIDR prefix length `0..=128`, failing on non-contiguous masks.
+@inline(always)
+pub fn Ipv6Addr.mask_to_prefix(mask: Ipv6Addr) -> u8 fails { PrefixLenError } {
+    ipv6_mask_to_prefix(mask)?
+}
+
+/// Return `true` iff `mask` is a valid contiguous IPv6 network mask.
+@inline
+pub fn Ipv6Addr.is_valid_netmask(mask: Ipv6Addr) -> bool {
+    let prefix: u32 = mask.leading_ones()
+    if prefix == 0u32 {
+        mask.hi == 0u64 && mask.lo == 0u64
+    } else if prefix < 64u32 {
+        (mask.hi << prefix.to_u64()) == 0u64 && mask.lo == 0u64
+    } else if prefix == 64u32 {
+        mask.lo == 0u64
+    } else if prefix < 128u32 {
+        (mask.lo << (prefix - 64u32).to_u64()) == 0u64
+    } else {
+        true
+    }
+}
+
+// --- IPv6 RFC 6890 / standard predicates ---
+
+/// Return `true` if `ip` is `::`.
+@inline(always)
+pub fn Ipv6Addr.is_unspecified(ip: Ipv6Addr) -> bool {
+    ip.hi == 0u64 && ip.lo == 0u64
+}
+
+/// Return `true` if `ip` is `::1`.
+@inline(always)
+pub fn Ipv6Addr.is_loopback(ip: Ipv6Addr) -> bool {
+    ip.hi == 0u64 && ip.lo == 1u64
+}
+
+/// Return `true` if `ip` is Unique Local Address `fc00::/7` (RFC 4193).
+@inline(always)
+pub fn Ipv6Addr.is_unique_local(ip: Ipv6Addr) -> bool {
+    (ip.hi & 0xFE00_0000_0000_0000u64) == 0xFC00_0000_0000_0000u64
+}
+
+/// Alias of [[Ipv6Addr.is_unique_local]] (`fc00::/7`).
+@inline(always)
+pub fn Ipv6Addr.is_private(ip: Ipv6Addr) -> bool {
+    ip.is_unique_local()
+}
+
+/// Return `true` if `ip` is unicast link-local `fe80::/10` (RFC 4291).
+@inline(always)
+pub fn Ipv6Addr.is_link_local(ip: Ipv6Addr) -> bool {
+    (ip.hi & 0xFFC0_0000_0000_0000u64) == 0xFE80_0000_0000_0000u64
+}
+
+/// Return `true` if `ip` is multicast `ff00::/8` (RFC 4291).
+@inline(always)
+pub fn Ipv6Addr.is_multicast(ip: Ipv6Addr) -> bool {
+    (ip.hi & 0xFF00_0000_0000_0000u64) == 0xFF00_0000_0000_0000u64
+}
+
+/// Return `true` if `ip` is in RFC 3849 documentation space `2001:db8::/32`.
+@inline(always)
+pub fn Ipv6Addr.is_documentation(ip: Ipv6Addr) -> bool {
+    (ip.hi & 0xFFFF_FFFF_0000_0000u64) == 0x2001_0DB8_0000_0000u64
+}
+
+/// Return `false` for IPv6 (RFC 6598 CGNAT `100.64.0.0/10` is IPv4-only).
+@inline(always)
+pub fn Ipv6Addr.is_cgnat(_ip: Ipv6Addr) -> bool {
+    false
+}
+
+/// Return `true` if `ip` is an IPv4-mapped IPv6 address (`::ffff:0:0/96`).
+@inline(always)
+pub fn Ipv6Addr.is_ipv4_mapped(ip: Ipv6Addr) -> bool {
+    ip.hi == 0u64 && ((ip.lo >> 32u64) == 0xFFFFu64)
+}
+
+/// Extract the embedded [[Ipv4Addr]] if `ip` is IPv4-mapped (`::ffff:a.b.c.d`).
+@inline
+pub fn Ipv6Addr.to_ipv4_mapped(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if ip.is_ipv4_mapped() {
+        .Some(Ipv4Addr.from_u32((ip.lo & 0xFFFF_FFFFu64).to_u32()))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IpAddr (V4 | V6)
+// ---------------------------------------------------------------------------
+
+/// An IP address, either IPv4 or IPv6.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4 { pub addr: Ipv4Addr }
+    V6 { pub addr: Ipv6Addr }
+}
+
+impl std.Ord for IpAddr {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .V4 { addr: a4 } => match b {
+                .V4 { addr: b4 } => a4.cmp(b4),
+                .V6 { .. } => Ordering.Less,
+            },
+            .V6 { addr: a6 } => match b {
+                .V4 { .. } => Ordering.Greater,
+                .V6 { addr: b6 } => a6.cmp(b6),
+            },
+        }
+    }
+    @inline(always)
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Hash for IpAddr {
+    @inline
+    fn hash(v: Self) -> u64 {
+        match v {
+            .V4 { addr } => hash_mix(std.Hash.hash(addr), 4u64),
+            .V6 { addr } => hash_mix(std.Hash.hash(addr), 6u64),
+        }
+    }
+}
+
+/// Construct an `IpAddr.V4` from four octets.
+@inline(always)
+pub fn IpAddr.v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    .V4 { addr: Ipv4Addr.new(a, b, c, d) }
+}
+
+/// Construct an `IpAddr.V6` from an [[Ipv6Addr]].
+@inline(always)
+pub fn IpAddr.v6(addr: Ipv6Addr) -> IpAddr {
+    .V6 { addr: addr }
+}
+
+/// Return `true` if `ip` is an IPv4 address.
+@inline(always)
+pub fn IpAddr.is_ipv4(ip: IpAddr) -> bool {
+    ip is .V4 { .. }
+}
+
+/// Return `true` if `ip` is an IPv6 address.
+@inline(always)
+pub fn IpAddr.is_ipv6(ip: IpAddr) -> bool {
+    ip is .V6 { .. }
+}
+
+/// Compare two [[IpAddr]] values (`V4 < V6`, then big-endian numeric order).
+@inline(always)
+pub fn IpAddr.cmp(a: IpAddr, b: IpAddr) -> Ordering {
+    std.Ord.cmp(a, b)
+}
+
+/// Convert an [[IpAddr]] network mask into a CIDR prefix length.
+pub fn ip_mask_to_prefix(mask: IpAddr) -> u8 fails { PrefixLenError } {
+    match mask {
+        .V4 { addr } => ipv4_mask_to_prefix(addr)?,
+        .V6 { addr } => ipv6_mask_to_prefix(addr)?,
+    }
+}
+
+/// Return `true` iff `mask` is a valid contiguous network mask.
+pub fn IpAddr.is_valid_netmask(mask: IpAddr) -> bool {
+    match mask {
+        .V4 { addr } => addr.is_valid_netmask(),
+        .V6 { addr } => addr.is_valid_netmask(),
+    }
+}
+
+/// Return `true` if `ip` is unspecified (`0.0.0.0` or `::`).
+pub fn IpAddr.is_unspecified(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_unspecified(), .V6 { addr } => addr.is_unspecified() }
+}
+
+/// Return `true` if `ip` is loopback (`127.0.0.0/8` or `::1`).
+pub fn IpAddr.is_loopback(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_loopback(), .V6 { addr } => addr.is_loopback() }
+}
+
+/// Return `true` if `ip` is private (`10/8`, `172.16/12`, `192.168/16`, or `fc00::/7`).
+pub fn IpAddr.is_private(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_private(), .V6 { addr } => addr.is_private() }
+}
+
+/// Return `true` if `ip` is link-local (`169.254/16` or `fe80::/10`).
+pub fn IpAddr.is_link_local(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_link_local(), .V6 { addr } => addr.is_link_local() }
+}
+
+/// Return `true` if `ip` is multicast (`224/4` or `ff00::/8`).
+pub fn IpAddr.is_multicast(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_multicast(), .V6 { addr } => addr.is_multicast() }
+}
+
+/// Return `true` if `ip` is in a documentation prefix (RFC 5737 / RFC 3849).
+pub fn IpAddr.is_documentation(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_documentation(), .V6 { addr } => addr.is_documentation() }
+}
+
+/// Return `true` if `ip` is in CGNAT `100.64.0.0/10` (RFC 6598).
+pub fn IpAddr.is_cgnat(ip: IpAddr) -> bool {
+    match ip { .V4 { addr } => addr.is_cgnat(), .V6 { addr } => addr.is_cgnat() }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Strict Parsers (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Parse a strict dotted-decimal IPv4 address from `data[start..end]` with 0 heap
+/// allocations. Rejects leading zeros (`01.2.3.4`), signs, spaces, and octets `> 255`.
+pub fn parse_ipv4_bytes(data: [u8], start: u64, end: u64) -> Ipv4Addr fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let span: u64 = end - start
+    if span < 7u64 || span > 15u64 {
+        fail AddrParseError.new(.InvalidSyntax)
+    }
+    let bits: u32 = 0u32
+    let p: u64 = start
+    let part: u64 = 0u64
+    while part < 4u64 {
+        if p >= end {
+            fail AddrParseError.new(.InvalidOctet)
+        }
+        let first: u8 = data[p]
+        if first < 0x30u8 || first > 0x39u8 {
+            fail AddrParseError.new(.InvalidOctet)
+        }
+        let val: u32 = (first - 0x30u8).to_u32()
+        let digits: u64 = 1u64
+        p += 1u64
+        while p < end {
+            let b: u8 = data[p]
+            if b == 0x2Eu8 {
+                break
+            }
+            if b < 0x30u8 || b > 0x39u8 {
+                fail AddrParseError.new(.InvalidOctet)
+            }
+            if first == 0x30u8 {
+                fail AddrParseError.new(.LeadingZero)
+            }
+            digits += 1u64
+            if digits > 3u64 {
+                fail AddrParseError.new(.InvalidOctet)
+            }
+            val = (val * 10u32) + (b - 0x30u8).to_u32()
+            p += 1u64
+        }
+        if val > 255u32 {
+            fail AddrParseError.new(.InvalidOctet)
+        }
+        bits = (bits << 8u32) | val
+        if part < 3u64 {
+            if p >= end || data[p] != 0x2Eu8 {
+                fail AddrParseError.new(.InvalidSyntax)
+            }
+            p += 1u64
+        } else if p != end {
+            fail AddrParseError.new(.TrailingData)
+        }
+        part += 1u64
+    }
+    Ipv4Addr { bits: bits }
+}
+
+/// Parse an [[Ipv4Addr]] from `s` with zero heap allocations.
+pub fn Ipv4Addr.parse(s: str) -> Ipv4Addr fails { AddrParseError } {
+    parse_ipv4_bytes(s, 0u64, s.len())?
+}
+
+/// Parse an [[Ipv4Addr]] from `data` with zero heap allocations.
+pub fn Ipv4Addr.parse_bytes(data: [u8]) -> Ipv4Addr fails { AddrParseError } {
+    parse_ipv4_bytes(data, 0u64, data.len())?
+}
+
+priv const HEX_LUT: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+@inline(always)
+priv fn hex_digit_val(b: u8) -> u16 {
+    let v: u8 = HEX_LUT[b.to_u64()]
+    if v == 255u8 { 0xFFFFu16 } else { v.to_u16() }
+}
+
+/// Parse a strict RFC 4291 IPv6 address from `data[start..end]` with 0 heap allocations.
+/// Supports `::` zero compression (requiring at least one elided 16-bit group),
+/// mixed-case hex groups (1..=4 digits), and embedded dotted-decimal IPv4 suffixes
+/// (e.g. `::ffff:192.0.2.1`), matching `ipnet 2.12.3` and Rust `std::net::Ipv6Addr`.
+pub fn parse_ipv6_bytes(data: [u8], start: u64, end: u64) -> Ipv6Addr fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    let span: u64 = end - start
+    if span < 2u64 || span > 45u64 {
+        fail AddrParseError.new(.InvalidSyntax)
+    }
+    let head: [u16; 8] = [0u16; 8]
+    let tail: [u16; 8] = [0u16; 8]
+    let head_len: u64 = 0u64
+    let tail_len: u64 = 0u64
+    let seen_ellipsis: bool = false
+    let p: u64 = start
+
+    if data[p] == 0x3Au8 {
+        if p + 1u64 >= end || data[p + 1u64] != 0x3Au8 {
+            fail AddrParseError.new(.InvalidSyntax)
+        }
+        seen_ellipsis = true
+        p += 2u64
+        if p == end {
+            return Ipv6Addr.unspecified()
+        }
+        if data[p] == 0x3Au8 {
+            fail AddrParseError.new(.InvalidEllipsis)
+        }
+    }
+
+    while p < end {
+        let group_start: u64 = p
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        let saw_dot: bool = false
+        while p < end {
+            let b: u8 = data[p]
+            if b == 0x3Au8 {
+                break
+            }
+            if b == 0x2Eu8 {
+                saw_dot = true
+                break
+            }
+            let hv: u16 = hex_digit_val(b)
+            if hv == 0xFFFFu16 {
+                fail AddrParseError.new(.InvalidHextet)
+            }
+            digits += 1u64
+            if digits > 4u64 {
+                fail AddrParseError.new(.InvalidHextet)
+            }
+            val = (val << 4u32) | hv.to_u32()
+            p += 1u64
+        }
+
+        if saw_dot {
+            if !seen_ellipsis && head_len == 0u64 {
+                fail AddrParseError.new(.InvalidSyntax)
+            }
+            let v4: Ipv4Addr = parse_ipv4_bytes(data, group_start, end)?
+            let hi16: u16 = ((v4.bits >> 16u32) & 0xFFFFu32).to_u16()
+            let lo16: u16 = (v4.bits & 0xFFFFu32).to_u16()
+            if !seen_ellipsis {
+                if head_len + 2u64 > 8u64 {
+                    fail AddrParseError.new(.InvalidSyntax)
+                }
+                head[head_len] = hi16
+                head[head_len + 1u64] = lo16
+                head_len += 2u64
+            } else {
+                if head_len + tail_len + 2u64 >= 8u64 {
+                    fail AddrParseError.new(.InvalidEllipsis)
+                }
+                tail[tail_len] = hi16
+                tail[tail_len + 1u64] = lo16
+                tail_len += 2u64
+            }
+            p = end
+            break
+        }
+
+        if digits == 0u64 {
+            fail AddrParseError.new(.InvalidHextet)
+        }
+
+        if !seen_ellipsis {
+            if head_len >= 8u64 {
+                fail AddrParseError.new(.InvalidSyntax)
+            }
+            head[head_len] = val.to_u16()
+            head_len += 1u64
+        } else {
+            if head_len + tail_len + 1u64 >= 8u64 {
+                fail AddrParseError.new(.InvalidEllipsis)
+            }
+            tail[tail_len] = val.to_u16()
+            tail_len += 1u64
+        }
+
+        if p == end {
+            break
+        }
+        // data[p] == ':'
+        p += 1u64
+        if p == end {
+            fail AddrParseError.new(.InvalidSyntax)
+        }
+        if data[p] == 0x3Au8 {
+            if seen_ellipsis {
+                fail AddrParseError.new(.InvalidEllipsis)
+            }
+            seen_ellipsis = true
+            p += 1u64
+            if p == end {
+                break
+            }
+            if data[p] == 0x3Au8 {
+                fail AddrParseError.new(.InvalidEllipsis)
+            }
+        }
+    }
+
+    if !seen_ellipsis {
+        if head_len != 8u64 {
+            fail AddrParseError.new(.InvalidSyntax)
+        }
+        return Ipv6Addr.from_segments(head)
+    }
+
+    if head_len + tail_len >= 8u64 {
+        fail AddrParseError.new(.InvalidEllipsis)
+    }
+
+    let out: [u16; 8] = [0u16; 8]
+    let i: u64 = 0u64
+    while i < head_len {
+        out[i] = head[i]
+        i += 1u64
+    }
+    let tail_start: u64 = 8u64 - tail_len
+    let j: u64 = 0u64
+    while j < tail_len {
+        out[tail_start + j] = tail[j]
+        j += 1u64
+    }
+    Ipv6Addr.from_segments(out)
+}
+
+/// Parse an [[Ipv6Addr]] from `s` with zero heap allocations.
+pub fn Ipv6Addr.parse(s: str) -> Ipv6Addr fails { AddrParseError } {
+    parse_ipv6_bytes(s, 0u64, s.len())?
+}
+
+/// Parse an [[Ipv6Addr]] from `data` with zero heap allocations.
+pub fn Ipv6Addr.parse_bytes(data: [u8]) -> Ipv6Addr fails { AddrParseError } {
+    parse_ipv6_bytes(data, 0u64, data.len())?
+}
+
+/// Parse either an IPv4 or IPv6 address from `data[start..end]` with 0 heap allocations.
+pub fn parse_ip_bytes(data: [u8], start: u64, end: u64) -> IpAddr fails { AddrParseError } {
+    if start >= end {
+        fail AddrParseError.new(.Empty)
+    }
+    if std.bytes.find_byte(data, start, end, 0x3Au8) < end {
+        .V6 { addr: parse_ipv6_bytes(data, start, end)? }
+    } else {
+        .V4 { addr: parse_ipv4_bytes(data, start, end)? }
+    }
+}
+
+/// Parse an [[IpAddr]] from `s` with zero heap allocations.
+pub fn IpAddr.parse(s: str) -> IpAddr fails { AddrParseError } {
+    parse_ip_bytes(s, 0u64, s.len())?
+}
+
+/// Parse an [[IpAddr]] from `data` with zero heap allocations.
+pub fn IpAddr.parse_bytes(data: [u8]) -> IpAddr fails { AddrParseError } {
+    parse_ip_bytes(data, 0u64, data.len())?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Formatters (`format_into`, `push_into`, `to_str`)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn write_byte_checked(b: u8, mut dst: [u8], p: u64) -> u64 fails { FormatError } {
+    if p >= dst.len() {
+        fail FormatError.new(p + 1u64, dst.len())
+    }
+    dst[p] = b
+    p + 1u64
+}
+
+@inline
+priv fn write_slice_checked(src: [u8], mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let n: u64 = src.len()
+    if at + n > dst.len() {
+        fail FormatError.new(at + n, dst.len())
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+    at + n
+}
+
+@inline
+priv fn write_dec_u8_checked(v: u8, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let p: u64 = at
+    if v >= 100u8 {
+        p = write_byte_checked(0x30u8 + (v / 100u8), mut dst, p)?
+        let rem: u8 = v % 100u8
+        p = write_byte_checked(0x30u8 + (rem / 10u8), mut dst, p)?
+        p = write_byte_checked(0x30u8 + (rem % 10u8), mut dst, p)?
+    } else if v >= 10u8 {
+        p = write_byte_checked(0x30u8 + (v / 10u8), mut dst, p)?
+        p = write_byte_checked(0x30u8 + (v % 10u8), mut dst, p)?
+    } else {
+        p = write_byte_checked(0x30u8 + v, mut dst, p)?
+    }
+    p
+}
+
+@inline
+priv fn write_hex_u16_lower_checked(v: u16, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let p: u64 = at
+    let started: bool = false
+    let n3: u16 = (v >> 12u16) & 0xFu16
+    if n3 != 0u16 {
+        p = write_byte_checked(HEX_LOWER[n3.to_u64()], mut dst, p)?
+        started = true
+    }
+    let n2: u16 = (v >> 8u16) & 0xFu16
+    if started || n2 != 0u16 {
+        p = write_byte_checked(HEX_LOWER[n2.to_u64()], mut dst, p)?
+        started = true
+    }
+    let n1: u16 = (v >> 4u16) & 0xFu16
+    if started || n1 != 0u16 {
+        p = write_byte_checked(HEX_LOWER[n1.to_u64()], mut dst, p)?
+    }
+    let n0: u16 = v & 0xFu16
+    write_byte_checked(HEX_LOWER[n0.to_u64()], mut dst, p)?
+}
+
+/// Format `ip` in dotted-decimal form into `dst[at..]` with 0 heap allocations,
+/// returning bytes written (`<= 15`).
+pub fn Ipv4Addr.format_into(ip: Ipv4Addr, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    let p: u64 = write_dec_u8_checked(ip.a(), mut dst, at)?
+    p = write_byte_checked(0x2Eu8, mut dst, p)?
+    p = write_dec_u8_checked(ip.b(), mut dst, p)?
+    p = write_byte_checked(0x2Eu8, mut dst, p)?
+    p = write_dec_u8_checked(ip.c(), mut dst, p)?
+    p = write_byte_checked(0x2Eu8, mut dst, p)?
+    p = write_dec_u8_checked(ip.d(), mut dst, p)?
+    p - at
+}
+
+/// Append canonical dotted-decimal `ip` into `out`.
+pub fn Ipv4Addr.push_into(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = ip.format_into(mut buf, 0u64) catch { FormatError { .. } => 0u64 }
+    out.push_bytes(buf[0u64..n])
+}
+
+/// Format `ip` as a canonical dotted-decimal `str` (e.g. `"192.168.1.1"`).
+pub fn Ipv4Addr.to_str(ip: Ipv4Addr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64)
+    ip.push_into(mut out)
+    out.into_str_lossy()
+}
+
+/// Format `ip` in RFC 5952 canonical lowercase form into `dst[at..]` with 0 heap
+/// allocations, returning bytes written (`<= 45`).
+pub fn Ipv6Addr.format_into(ip: Ipv6Addr, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    if ip.is_ipv4_mapped() {
+        let p: u64 = write_slice_checked("::ffff:", mut dst, at)?
+        let v4: Ipv4Addr = Ipv4Addr.from_u32((ip.lo & 0xFFFF_FFFFu64).to_u32())
+        let vn: u64 = v4.format_into(mut dst, p)?
+        return (p + vn) - at
+    }
+
+    let segs: [u16; 8] = ip.segments()
+    // RFC 5952 section 4.2: longest leftmost run of >= 2 consecutive zero segments.
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = i
+            }
+            cur_len += 1u64
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+        i += 1u64
+    }
+    if best_len < 2u64 {
+        best_start = 8u64
+        best_len = 0u64
+    }
+
+    let p: u64 = at
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        if idx == best_start {
+            p = write_byte_checked(0x3Au8, mut dst, p)?
+            p = write_byte_checked(0x3Au8, mut dst, p)?
+            idx += best_len
+            continue
+        }
+        if idx > 0u64 && !(best_len > 0u64 && idx == best_start + best_len) {
+            p = write_byte_checked(0x3Au8, mut dst, p)?
+        }
+        p = write_hex_u16_lower_checked(segs[idx], mut dst, p)?
+        idx += 1u64
+    }
+    p - at
+}
+
+/// Append RFC 5952 canonical lowercase `ip` into `out`.
+pub fn Ipv6Addr.push_into(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    let buf: [u8; 48] = [0u8; 48]
+    let n: u64 = ip.format_into(mut buf, 0u64) catch { FormatError { .. } => 0u64 }
+    out.push_bytes(buf[0u64..n])
+}
+
+/// Format `ip` as an RFC 5952 canonical lowercase `str` (e.g. `"2001:db8::1"`).
+pub fn Ipv6Addr.to_str(ip: Ipv6Addr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(45u64)
+    ip.push_into(mut out)
+    out.into_str_lossy()
+}
+
+/// Format `ip` into `dst[at..]` with 0 heap allocations, returning bytes written.
+pub fn IpAddr.format_into(ip: IpAddr, mut dst: [u8], at: u64) -> u64 fails { FormatError } {
+    match ip {
+        .V4 { addr } => addr.format_into(mut dst, at)?,
+        .V6 { addr } => addr.format_into(mut dst, at)?,
+    }
+}
+
+/// Append canonical `ip` into `out`.
+pub fn IpAddr.push_into(ip: IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4 { addr } => addr.push_into(mut out),
+        .V6 { addr } => addr.push_into(mut out),
+    }
+}
+
+/// Format `ip` as a canonical `str`.
+pub fn IpAddr.to_str(ip: IpAddr) -> str {
+    match ip {
+        .V4 { addr } => addr.to_str(),
+        .V6 { addr } => addr.to_str(),
+    }
+}
