@@ -146,6 +146,27 @@ assert agg.len() == 3u64
   and `Ipv6AddrRange.count_u128()` returns `Option<(u64, u64)>` (`.None` only for the full
   `2^128` range `::/0`).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ipnet` 2.12.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`5232162450421267617`), ABBA interleaving, and `5×` liveness gates. Full harness and all 270 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 265-ipnet-cidr Benchmark Workload (BGP/Cloud IPv4 & IPv6 CIDR Aggregation + Lookup)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.599 ms/call | 1.068 ms/call | **Blood 1.78× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2104 KiB | 2372 KiB | -11% |
+| **Native ELF binary** (stripped release) | 210.0 KiB | 334.5 KiB | -37% |
+| **Release build time** (cold) | 3.2s | 2.4s | 0.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.814 ms/call | 1.630 ms/call | **Blood 2.00× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 60.3 KiB / **21.2 KiB** | 68.0 KiB / 24.6 KiB | -14% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 37.1 KiB / **16.2 KiB** | 49.1 KiB / 19.2 KiB | -16% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=55 executed=55 passed=55 failed=0 skipped=0 refused=0` (1.02s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.78× faster natively** (`0.599 ms` vs `1.068 ms`) and **Blood is 2.00× faster in WASM32** (-16% `Oz` gz), with `0 unsafe`, `caps: []`, -37% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
