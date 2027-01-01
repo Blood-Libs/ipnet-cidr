@@ -1,8 +1,18 @@
 # `ipnet_cidr` — Pure Blood Zero-Alloc IPv4/IPv6 CIDR Network Library
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ipnet-cidr@v0.1.0 --name ipnet_cidr` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ipnet-cidr/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ipnet-cidr/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ipnet-cidr@v0.1.0 --name ipnet_cidr`
+> **Docs & Benchmarks:** [blood-libs.github.io/ipnet-cidr/](https://blood-libs.github.io/ipnet-cidr/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.599 ms | 1.068 ms | **Blood 1.78× faster** |
+| WASM32 `Oz` gz | 16.2 KiB | 19.2 KiB | -16% |
+| Native ELF / RSS | 210.0 KiB / 2104 KiB | 334.5 KiB / 2372 KiB | -37% ELF |
+| LLVM Tests | 55/55 passed (1.02s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation **IPv4/IPv6 CIDR network library** in pure **Blood `v0.0.26`**
 with full semantic parity against [`krisprice/ipnet`](https://github.com/krisprice/ipnet)
