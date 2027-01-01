@@ -1,0 +1,25 @@
+# ipnet-cidr (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep IPv4/IPv6 CIDR network arithmetic codec: RFC 5952 IPv6/IPv4 parsers, with_netmask, supernet/subnets/hosts zero-alloc iterators, radix-sorted route aggregation & RFC 6890 predicates
+
+- Version: v0.1.0
+- Package name: ipnet_cidr
+- Install: `blood pkg add github:Blood-Libs/ipnet-cidr@v0.1.0 --name ipnet_cidr`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/ipnet-cidr
+- Docs: https://blood-libs.github.io/ipnet-cidr/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.599 ms vs Rust 1.068 ms (1.78x Rust/Blood)
+- WASM32: Blood 0.814 ms vs Rust 1.630 ms
+- Native ELF: Blood 210.0 KiB vs Rust 334.5 KiB (-37%)
+- Peak RSS: Blood 2104 KiB vs Rust 2372 KiB (-11%)
+
+## Modules (4 source files, 4716 LOC, 15 pub fn)
+- `aggregate.blood` (198 LOC, 3 pub fn, 0 pub types)
+- `error.blood` (82 LOC, 0 pub fn, 4 pub types)
+- `ip.blood` (1303 LOC, 6 pub fn, 3 pub types)
+- `net.blood` (1403 LOC, 6 pub fn, 9 pub types)
